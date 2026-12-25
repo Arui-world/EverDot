@@ -1,0 +1,21 @@
+{
+  "template": true,
+  "case_id": null,
+  "version": null,
+  "acceptance_ids": [],
+  "input_redacted": null,
+  "initial_state_ref": null,
+  "permissions": [],
+  "expected_outcomes": [],
+  "allowed_tool_paths": [],
+  "argument_constraints": [],
+  "forbidden_effects": [],
+  "relevant_memory_refs": [],
+  "time_window": null,
+  "budget": null,
+  "environment_ref": null,
+  "model_version": null,
+  "prompt_version": null,
+  "repeat_count": null,
+  "grading_rubric": null
+}

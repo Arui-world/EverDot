@@ -1,0 +1,4 @@
+interface:
+  display_name: "代码审查"
+  short_description: "从 Git Diff 追踪调用链，按变更验证问题并给出修复建议"
+  default_prompt: "使用 $code-review 审查当前未提交的变更，按严重程度报告已证实的问题，不修改代码。"

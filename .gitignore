@@ -1,0 +1,26 @@
+# Generated dependencies and test output
+node_modules/
+dist/
+coverage/
+.venv/
+__pycache__/
+.pytest_cache/
+*.tsbuildinfo
+*.log
+
+# Secrets and local execution data
+/EverDot-项目完整形态-v1.md
+.env
+.env.*
+!.env.example
+/data/
+/sessions/
+/artifacts/
+/evals/runs/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pem
+*.key
+/.everdot-init-backup/
