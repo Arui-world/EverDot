@@ -1,0 +1,41 @@
+{"unsafe":[[1,"claimed","A",null],[2,"claimed","B",null]]}
+{"time":10,"action":"win E1","result":"claimed","box":"main","lease":{"owner":"A","epoch":1,"expires":20},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":10,"action":"stale read E2","result":"busy","box":"main","lease":{"owner":"A","epoch":1,"expires":20},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":11,"action":"fresh read E2","result":"busy","box":"main","lease":{"owner":"A","epoch":1,"expires":20},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":11,"action":"other box","result":"claimed","box":"other","lease":{"owner":"B","epoch":1,"expires":21},"rows":[[1,"claimed","B",1]]}
+{"time":12,"action":"other done","result":1,"box":"other","lease":{"owner":null,"epoch":1,"expires":0},"rows":[[1,"done","B",1]]}
+{"time":12,"action":"renew","result":1,"box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":20,"action":"renewal still valid","result":"busy","box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":22,"action":"expired renew","result":0,"box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":22,"action":"expired complete","result":0,"box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":22,"action":"obsolete CAS","result":"busy","box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":22,"action":"skip E1","result":"not-head","box":"main","lease":{"owner":"A","epoch":1,"expires":22},"rows":[[1,"claimed","A",1],[2,"pending",null,null]]}
+{"time":22,"action":"recover E1","result":"claimed","box":"main","lease":{"owner":"B","epoch":2,"expires":32},"rows":[[1,"claimed","B",2],[2,"pending",null,null]]}
+{"time":23,"action":"late renew","result":0,"box":"main","lease":{"owner":"B","epoch":2,"expires":32},"rows":[[1,"claimed","B",2],[2,"pending",null,null]]}
+{"time":23,"action":"late complete","result":0,"box":"main","lease":{"owner":"B","epoch":2,"expires":32},"rows":[[1,"claimed","B",2],[2,"pending",null,null]]}
+{"time":23,"action":"complete E1","result":1,"box":"main","lease":{"owner":null,"epoch":2,"expires":0},"rows":[[1,"done","B",2],[2,"pending",null,null]]}
+{"time":24,"action":"take E2","result":"claimed","box":"main","lease":{"owner":"B","epoch":3,"expires":34},"rows":[[1,"done","B",2],[2,"claimed","B",3]]}
+{"time":24,"action":"same owner stale epoch","result":0,"box":"main","lease":{"owner":"B","epoch":3,"expires":34},"rows":[[1,"done","B",2],[2,"claimed","B",3]]}
+{"time":24,"action":"same owner stale complete","result":0,"box":"main","lease":{"owner":"B","epoch":3,"expires":34},"rows":[[1,"done","B",2],[2,"claimed","B",3]]}
+{"time":24,"action":"complete E2","result":1,"box":"main","lease":{"owner":null,"epoch":3,"expires":0},"rows":[[1,"done","B",2],[2,"done","B",3]]}
+{"time":25,"action":"duplicate complete","result":0,"box":"main","lease":{"owner":null,"epoch":3,"expires":0},"rows":[[1,"done","B",2],[2,"done","B",3]]}
+{"time":10,"action":"win E1","result":"claimed","box":"main","lease":{"owner":"B","epoch":1,"expires":20},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":10,"action":"stale read E2","result":"busy","box":"main","lease":{"owner":"B","epoch":1,"expires":20},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":11,"action":"fresh read E2","result":"busy","box":"main","lease":{"owner":"B","epoch":1,"expires":20},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":11,"action":"other box","result":"claimed","box":"other","lease":{"owner":"A","epoch":1,"expires":21},"rows":[[1,"claimed","A",1]]}
+{"time":12,"action":"other done","result":1,"box":"other","lease":{"owner":null,"epoch":1,"expires":0},"rows":[[1,"done","A",1]]}
+{"time":12,"action":"renew","result":1,"box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":20,"action":"renewal still valid","result":"busy","box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":22,"action":"expired renew","result":0,"box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":22,"action":"expired complete","result":0,"box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":22,"action":"obsolete CAS","result":"busy","box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":22,"action":"skip E1","result":"not-head","box":"main","lease":{"owner":"B","epoch":1,"expires":22},"rows":[[1,"claimed","B",1],[2,"pending",null,null]]}
+{"time":22,"action":"recover E1","result":"claimed","box":"main","lease":{"owner":"A","epoch":2,"expires":32},"rows":[[1,"claimed","A",2],[2,"pending",null,null]]}
+{"time":23,"action":"late renew","result":0,"box":"main","lease":{"owner":"A","epoch":2,"expires":32},"rows":[[1,"claimed","A",2],[2,"pending",null,null]]}
+{"time":23,"action":"late complete","result":0,"box":"main","lease":{"owner":"A","epoch":2,"expires":32},"rows":[[1,"claimed","A",2],[2,"pending",null,null]]}
+{"time":23,"action":"complete E1","result":1,"box":"main","lease":{"owner":null,"epoch":2,"expires":0},"rows":[[1,"done","A",2],[2,"pending",null,null]]}
+{"time":24,"action":"take E2","result":"claimed","box":"main","lease":{"owner":"A","epoch":3,"expires":34},"rows":[[1,"done","A",2],[2,"claimed","A",3]]}
+{"time":24,"action":"same owner stale epoch","result":0,"box":"main","lease":{"owner":"A","epoch":3,"expires":34},"rows":[[1,"done","A",2],[2,"claimed","A",3]]}
+{"time":24,"action":"same owner stale complete","result":0,"box":"main","lease":{"owner":"A","epoch":3,"expires":34},"rows":[[1,"done","A",2],[2,"claimed","A",3]]}
+{"time":24,"action":"complete E2","result":1,"box":"main","lease":{"owner":null,"epoch":3,"expires":0},"rows":[[1,"done","A",2],[2,"done","A",3]]}
+{"time":25,"action":"duplicate complete","result":0,"box":"main","lease":{"owner":null,"epoch":3,"expires":0},"rows":[[1,"done","A",2],[2,"done","A",3]]}

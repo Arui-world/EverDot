@@ -4,8 +4,8 @@
 
 ## 工作入口
 
-- 先读变更对应的规格及基线相关章节。§ 编号对应本地架构原文，有权访问时按需补读。目录结构与依赖看 §6.2、§13，身份、交接和单循环看 §4、§6.4，恢复看 §6.1–6.3、§10，记忆看 §7、§12，工具和设备看 §2.3、§5、§8，实验看 §14–15、§18。冲突见 [待确认事项](docs/decisions-pending.md)。
-- 当前工程资产位于 docs、specs、.agents/skills、scripts、tests、evals、infra 和 .github。§13 是目标布局。出现第一项已批准的实现时再建立相应包。
+- 按任务读相关规格、架构基线章节和 [开发流程](docs/development.md) 对应部分；启动或接续阶段、项目进度不明确时，必读路线图（`docs/roadmap.md`）并按 [阶段交接与接续](docs/development.md#阶段交接与接续) 核对进度与授权；其他任务仅按需补读路线图、ADR、代码、测试及必要 Skill，不默认加载全库 Markdown。§ 编号对应本地架构原文，有权访问时按需补读。目录结构与依赖看 §6.2、§13，身份、交接和单循环看 §4、§6.4，恢复看 §6.1–6.3、§10，记忆看 §7、§12，工具和设备看 §2.3、§5、§8，实验看 §14–15、§18。冲突见 [待确认事项](docs/decisions-pending.md)。
+- 按 §13 目标布局，仅在出现已批准的实现需求时建立相应包。
 - Node ≥ 22.19。单机 apps/server 用 Hono 与 SQLite。packages/core 无 I/O，runtime 独占 Pi Durable 装配与审批拦截，worker 负责收件、租约、派发和交付。channels 做适配，memory、evidence 分别管记忆和证据。browser-use 为隔离的 Python 服务。不要复制调度器或扩展尚未确认的 SDK 接口。
 
 ## 关键约束
@@ -16,6 +16,11 @@
 
 ## 任务与完成标准
 
-- 使用 [规格模板](specs/README.md) 明确验收条件。用户确认后才能从规划进入实现。按需用 `$feature-development`、`$testing`、`$debugging`。正式审查在新对话用 `$code-review`，默认只读。
+- 按 [分级开发流程](docs/development.md#分级开发流程) 判断风险。阶段共用已确认 [规格](specs/README.md)，超获批范围先补规格并确认，高风险不得降级。用户确认后才进入实现。
 - 在根目录运行 `node scripts/check.cjs` 和 `node --test tests/engineering.test.cjs` 验证工程资产及检查脚本。涉及实现时另跑已配置的构建和相关测试。影响模型行为时按 [评测计划](evals/README.md) 单独验证。
-- 对照验收编号说明变更、证据、剩余风险及未执行项。同步受影响文档。按 [开发流程](docs/development.md) 交接复审，不能以自检代替独立 AICR。未经明确授权不提交、推送、部署或更新规则。
+- Coding AI 不得自行启动独立审查 Agent。逐 T 记录证据并继续获批工作；整项委托完成后统一交接，由用户在独立新会话启动 `$code-review` 及必要复审。阶段正式交付须独立 AICR，自检和 CI 均不能替代。
+- 对照适用验收编号说明变更、证据、剩余风险及未执行项，同步受影响文档。未经明确授权不提交、推送、部署或更新规则。
+
+## Skill 持续改进
+
+- 默认不修改 Skill。仅在有可复用证据且用户明确确认范围后，按 [开发流程中的持续改进规则](docs/development.md#skill-持续改进) 最小修改、验证与报告；不得擅自扩展职责。

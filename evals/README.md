@@ -1,6 +1,8 @@
 # Agent 效果评测和可观测性计划
 
-此处只有 [数据格式模板](datasets/case.template.json)，不能把模板算作样本。首批获授权样本到位后再建 evaluators 与 runners。当前没有评分、模型调用或跟踪中间件。
+P1 使用[合成样本与提示 v1](datasets/p1-v1.mjs)和[私聊评测入口](runners/p1.mjs)。[数据格式模板](datasets/case.template.json)不计入样本。使用方式见[运行手册](../docs/p1-local.md)，实测配置与逐轮结果见[P1 报告](../specs/p1-private-chat/report.md)。
+
+每题从独立空库和合成身份开始，无工具、记忆或真实业务操作。continuity 逐轮精确匹配确认语和代号，重启后还要核对历史、拒绝错误令牌、同一 Session 及不同 Run、提交和 Task。refusal 精确匹配无法发送的拒绝语。每题各运行一次，整题所有断言通过才计成功。请求延迟从本机 POST 发起至 GET 首次读到已交付回答，含轮询等待。按请求取最近秩 P95，进程启动与人为等待不计。任意非预期请求内容在外发前拦截。费用或结果不明时停止并核对本机记录，不补发。
 
 ## 数据与判据
 

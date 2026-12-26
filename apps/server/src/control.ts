@@ -1,0 +1,174 @@
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { admission, type Message } from "../../../packages/core/src/message.js";
+
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+const schema = `
+ CREATE TABLE binding (
+  id INTEGER PRIMARY KEY CHECK(id=1), principal TEXT NOT NULL, dot TEXT NOT NULL,
+  chat TEXT NOT NULL, session TEXT UNIQUE NOT NULL, verifier TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN(0,1))
+ ) STRICT;
+ CREATE TABLE event (
+  seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, box INTEGER NOT NULL REFERENCES binding(id),
+  client_key TEXT NOT NULL, input TEXT NOT NULL, created INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN('pending','claimed','done','failed','review')),
+  error TEXT, epoch INTEGER, submission INTEGER, duplicates INTEGER DEFAULT 0 NOT NULL,
+  UNIQUE(box,client_key)
+ ) STRICT;
+ CREATE INDEX waiting ON event(box,seq) WHERE state NOT IN ('done','failed');
+ PRAGMA user_version=1;`;
+
+export type Config = { dir: string; token: string; principal: string; dot: string; chat: string };
+export function openControl(config: Config) {
+  const { dir, token, principal, dot, chat } = config;
+  if (
+    !dir ||
+    ![principal, dot, chat].every(
+      (x) => typeof x === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(x),
+    ) ||
+    typeof token !== "string" ||
+    !/^[a-zA-Z0-9_-]{32,128}$/.test(token)
+  )
+    throw Error("Invalid private configuration");
+  const verifier = createHash("sha256").update(token).digest("hex");
+  const db = new DatabaseSync(join(dir, "control.db"));
+  try {
+    db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
+    const session = transaction(db, () => {
+      const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+        db.exec(schema);
+        db.prepare(
+          "INSERT INTO binding(id,principal,dot,chat,session,verifier) VALUES(1,?,?,?,?,?)",
+        ).run(principal, dot, chat, randomUUID(), verifier);
+      } else if (typeof version !== "number" || version < 1 || version > 5)
+        throw Error("Incompatible control database");
+      if (version === 0 || version === 1)
+        db.exec(`
+        CREATE TABLE inbox(box INTEGER PRIMARY KEY REFERENCES binding(id), owner TEXT,
+            epoch INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0) STRICT;
+        INSERT INTO inbox(box) VALUES(1);
+        CREATE TABLE run(id TEXT PRIMARY KEY, event TEXT NOT NULL REFERENCES event(id),
+            owner TEXT NOT NULL, epoch INTEGER NOT NULL, started INTEGER NOT NULL, UNIQUE(event,epoch)) STRICT;
+        PRAGMA user_version=2;`);
+      if (version < 3)
+        db.exec(`
+        CREATE TABLE writer(session TEXT PRIMARY KEY REFERENCES binding(session),
+          generation INTEGER NOT NULL, run TEXT NOT NULL REFERENCES run(id)) STRICT;
+        PRAGMA user_version=3;`);
+      if (version < 4)
+        db.exec(`
+       ALTER TABLE event ADD COLUMN task INTEGER;
+       ALTER TABLE run ADD COLUMN phase TEXT;
+       CREATE TABLE attempt (
+          id INTEGER PRIMARY KEY,event TEXT NOT NULL REFERENCES event(id),
+          run TEXT NOT NULL REFERENCES run(id),started INTEGER NOT NULL,
+          finished INTEGER, state TEXT NOT NULL,reason TEXT NOT NULL
+       ) STRICT;
+       CREATE INDEX by_event ON attempt(event);
+       PRAGMA user_version=4;`);
+      if (version < 5)
+        db.exec(`
+        CREATE TABLE outbox(
+          event TEXT PRIMARY KEY REFERENCES event(id), session TEXT NOT NULL REFERENCES binding(session),
+          answer TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'awaiting',
+          attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+          created INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE delivery(
+          event TEXT NOT NULL REFERENCES outbox(event), attempt INTEGER NOT NULL,
+          state TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER,
+          PRIMARY KEY(event,attempt)
+        ) STRICT;
+        CREATE TABLE visible(
+          event TEXT PRIMARY KEY REFERENCES outbox(event), delivered INTEGER NOT NULL
+        ) STRICT;
+        CREATE VIEW messages AS SELECT e.seq,e.box,e.id,e.client_key,e.input,
+          CASE WHEN e.state='done' THEN COALESCE(o.state,'review') ELSE e.state END state,
+          CASE WHEN o.state='failed' THEN 'delivery_failed' ELSE e.error END error,
+          CASE WHEN o.state='delivered' AND v.event IS NOT NULL THEN o.answer END answer
+          FROM event e JOIN binding b ON e.box=b.id
+          LEFT JOIN outbox o ON e.id=o.event AND o.session=b.session
+          LEFT JOIN visible v ON o.event=v.event;
+        PRAGMA user_version=5;`);
+      const row = db
+        .prepare(
+          "SELECT session FROM binding WHERE id=1 AND principal=? AND dot=? AND chat=? AND verifier=?",
+        )
+        .get(principal, dot, chat, verifier);
+      if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
+        throw Error("Binding mismatch");
+      return row.session;
+    });
+    if (db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal")
+      throw Error("WAL unavailable");
+    function authorized() {
+      return !!db
+        .prepare(
+          "SELECT 1 FROM binding WHERE id=1 AND enabled=1 AND session=? AND principal=? AND dot=? AND chat=? AND verifier=?",
+        )
+        .get(session, principal, dot, chat, verifier);
+    }
+    function accept(msg: Message) {
+      return transaction(db, () => {
+        if (!authorized()) return null;
+        const existing = db
+          .prepare("SELECT id,state,input FROM messages WHERE box=1 AND client_key=?")
+          .get(msg.key);
+        const decision = admission(existing?.input as string | undefined, msg.text);
+        if (decision === "conflict") return { kind: decision } as const;
+        if (existing) {
+          db.prepare("UPDATE event SET duplicates=duplicates+1 WHERE box=1 AND client_key=?").run(
+            msg.key,
+          );
+          return { kind: "duplicate", id: existing.id, state: existing.state } as const;
+        }
+        const id = randomUUID();
+        db.prepare("INSERT INTO event(box,id,client_key,input,created) VALUES(1,?,?,?,?)").run(
+          id,
+          msg.key,
+          msg.text,
+          Date.now(),
+        );
+        return { kind: "new", id, state: "pending" } as const;
+      });
+    }
+    function read(id?: string) {
+      db.exec("BEGIN");
+      try {
+        if (!authorized()) return null;
+        const select = "SELECT id,input,state,error,answer FROM messages WHERE box=1";
+        return id === undefined
+          ? db.prepare(`${select} ORDER BY seq`).all()
+          : db.prepare(`${select} AND id=?`).all(id);
+      } finally {
+        db.exec("COMMIT");
+      }
+    }
+    return {
+      db,
+      session,
+      authorized,
+      accept,
+      read,
+      write: <T>(fn: () => T) => transaction(db, fn),
+    };
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+export type Control = ReturnType<typeof openControl>;

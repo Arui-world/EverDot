@@ -19,3 +19,9 @@ jobs:
           package-manager-cache: false
       - run: node scripts/check.cjs
       - run: node --test tests/engineering.test.cjs
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run format
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test

@@ -1,0 +1,66 @@
+import { isAbsolute } from "node:path";
+import { serve } from "@hono/node-server";
+import { execute } from "../../../packages/runtime/src/session.js";
+import { startWorker } from "../../../packages/worker/src/pump.js";
+import { createApi } from "./api.js";
+
+function main() {
+  const {
+    EVERDOT_DATA: dir,
+    EVERDOT_TOKEN: token,
+    EVERDOT_MODEL: model,
+    EVERDOT_PORT: portText = "3090",
+  } = process.env;
+  const port = Number(portText);
+  if (
+    !dir ||
+    !isAbsolute(dir) ||
+    !token ||
+    model !== "local" ||
+    !Number.isInteger(port) ||
+    port < 0 ||
+    port > 65535
+  )
+    throw Error("invalid configuration");
+  const { control, app } = createApi(
+    { dir, token, principal: "test_user", dot: "test_dot", chat: "private" },
+    () => loop.wake(),
+  );
+  const loop = startWorker(control, execute);
+  const server = serve(
+    { fetch: app.fetch, hostname: "127.0.0.1", port, overrideGlobalObjects: false },
+    (info) => {
+      console.log(`EverDot local http://127.0.0.1:${info.port}`);
+      process.send?.({ port: info.port });
+    },
+  );
+  let stopping = false;
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    const drained = loop.stop();
+    server.close(() => {
+      void drained.finally(() => {
+        control.db.close();
+        if (process.connected) process.disconnect();
+      });
+    });
+  }
+  server.on("error", () => {
+    process.exitCode = 1;
+    console.error("listen_failed");
+    stop();
+  });
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  if (process.send)
+    process.on("message", (m) => {
+      if (m === "stop") stop();
+    });
+}
+try {
+  main();
+} catch {
+  console.error("startup_failed: check private directory, identity, local model and schema");
+  process.exitCode = 1;
+}

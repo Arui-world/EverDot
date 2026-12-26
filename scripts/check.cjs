@@ -59,7 +59,13 @@ const workflow = [
   "          node-version: '22'",
   '          package-manager-cache: false',
   '      - run: node scripts/check.cjs',
-  '      - run: node --test tests/engineering.test.cjs'
+  '      - run: node --test tests/engineering.test.cjs',
+  '      - run: npm ci --ignore-scripts --no-audit --no-fund',
+  '      - run: npm run format',
+  '      - run: npm run lint',
+  '      - run: npm run typecheck',
+  '      - run: npm run build',
+  '      - run: npm test'
 ]
 
 const reviewInterface = [
@@ -68,6 +74,25 @@ const reviewInterface = [
   /^  short_description: "[^"\\]+"$/,
   /^  default_prompt: "[^"\\]*\$code-review(?![\w-])[^"\\]*"$/
 ]
+
+// Only actual prose links and headings establish review routes.
+function reviewProse(md) {
+  const lines = md.replace(/<!--[\s\S]*?(?:-->|$)/g, '').split('\n')
+  let fence = null
+  return lines.map(line => {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && marker[2].trim() === '') fence = null
+      return ''
+    }
+    if (marker) { fence = marker[1]; return '' }
+    if (/^(?: {4}|\t)/.test(line)) return ''
+    return line.replace(/(`+)[\s\S]*?\1/g, '')
+  }).join('\n')
+}
+
+const reviewChecklist = 'references/review-checklist.md'
+const reviewSections = ['业务逻辑','安全性','并发与一致性','性能','异常处理','架构合理性']
 
 const privateArch = 'EverDot-项目完整形态-v1.md'
 const isPrivate = file => file.toLowerCase() === privateArch.toLowerCase()
@@ -150,22 +175,47 @@ function check(read, version, localArchitecture = false) {
     const head = md.match(/^---\n([\s\S]*?)\n---\n/)
     const meta = head ? head[1] : ''
     expect(meta.split('\n').includes('name: '+name) && /^description: \S.{1,1023}$/m.test(meta) && !meta.includes('[TODO'), name+' 元数据需检查')
+    const prose = reviewProse(md)
     const refs = [...md.matchAll(/\]\((references\/[^)]+)\)/g)].map(m=>m[1])
+    const directLinks = [...prose.matchAll(/(?<![!\\])\[([^\]\n]+)\]\((references\/[^)\n]+)\)/g)]
+    const referenceContents = new Map()
     for (const ref of refs) {
-      expect(/^references\/[a-z0-9-]+\.md$/.test(ref) && !!get(dir+ref), name+' 缺失引用 '+ref)
+      const target = ref.match(/^(references\/[a-z0-9-]+\.md)(?:#([^#\s]+))?$/)
+      const valid = target && (!target[2] ||
+        (name === 'code-review' && target[1] === reviewChecklist && reviewSections.includes(target[2])))
+      if (valid && !referenceContents.has(target[1])) referenceContents.set(target[1], get(dir+target[1]))
+      expect(valid && !!referenceContents.get(target[1]), name+' 缺失引用 '+ref)
     }
     if (name === 'code-review') {
-      const steps = [...md.matchAll(/^## \d+\. (.+)$/gm)].map(m=>m[1])
-      expect(steps.join('|') === '获取 Diff|上下文分析|多维度审查|证据验证|审查报告','审查步骤缺失或乱序')
-      for (const item of ['business','security','concurrency','performance','errors','architecture','verify','everdot','review-policy']) {
-        expect(refs.includes('references/'+item+'.md'), '缺少审查路由 '+item)
+
+      for (const item of ['verify','everdot','review-policy']) {
+        expect(directLinks.some(m => m[2] === 'references/'+item+'.md'), '缺少审查路由 '+item)
       }
+      const checklist = reviewProse(referenceContents.get(reviewChecklist) ?? get(dir+reviewChecklist))
+      const sections = [...checklist.matchAll(/^## (.+)$/gm)]
+      expect(sections.length === reviewSections.length && reviewSections.every(title => sections.filter(m => m[1] === title).length === 1), '审查清单章节缺失或重复')
+      for (let i = 0; i < sections.length; i++) {
+        const heading = sections[i]
+        const body = checklist.slice(heading.index + heading[0].length, sections[i+1]?.index)
+        expect(/^- \S/m.test(body), '缺少审查清单条款 '+heading[1])
+      }
+      expect(reviewSections.every(title => directLinks.some(m => m[1] === title && m[2] === reviewChecklist+'#'+title)),
+        '缺少或错误的审查清单章节路由')
+
       expect(matchesLayout(get(dir+'agents/openai.yaml'), reviewInterface),
         '审查入口配置不匹配，请核对 interface.default_prompt 中的 $code-review 和字段结构')
     }
   }
   const ci = get('.github/workflows/engineering.yml')
   expect(matchesLayout(ci, workflow), 'CI 配置不符合允许的工作流结构，请核对触发器、权限、任务与步骤')
+  const scripts = JSON.parse(get('package.json')).scripts
+  for (const [name, command] of Object.entries({
+    format: 'biome format apps packages tests/app scripts/app-test.mjs',
+    lint: 'biome lint apps packages tests/app scripts/app-test.mjs',
+    typecheck: 'tsc --noEmit', build: 'tsc', test: 'node scripts/app-test.mjs'
+  })) expect(scripts?.[name] === command, '应用门禁命令不匹配 ' + name)
+  get('package-lock.json')
+  get('scripts/app-test.mjs')
   const ignore = get('.gitignore')
   const rules = ignore.split('\n')
   for (const rule of ['.env','node_modules/','/data/', '/'+privateArch]) expect(rules.includes(rule),'缺少忽略项 '+rule)

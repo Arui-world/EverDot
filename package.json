@@ -1,0 +1,25 @@
+{
+  "name": "everdot",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "start": "node dist/apps/server/src/main.js",
+    "format": "biome format apps packages tests/app scripts/app-test.mjs",
+    "lint": "biome lint apps packages tests/app scripts/app-test.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node scripts/app-test.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.11",
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3"
+  }
+}

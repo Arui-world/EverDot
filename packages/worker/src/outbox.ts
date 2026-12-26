@@ -1,0 +1,74 @@
+import type { Claim, Store } from "./inbox.js";
+
+// The caller holds both leases and has started the control-plane settlement transaction.
+export function enqueue(store: Store, job: Claim, answer: string): undefined {
+  if (!store.db.isTransaction || !store.authorized()) throw Error("invalid settlement");
+  store.db
+    .prepare("INSERT INTO outbox(event,session,answer,created) VALUES(?,?,?,?)")
+    .run(job.id, store.session, answer, Date.now());
+}
+
+// There is no network delivery. Visibility and acknowledgement share one commit.
+// Interrupted attempts can be superseded atomically. A stale attempt cannot publish.
+export function dispatch(store: Store, beforeVisible?: () => void) {
+  const { db, write, session, authorized } = store;
+  const next = write(() => {
+    if (!authorized()) return null;
+    const row = db
+      .prepare(`SELECT o.event,o.attempts FROM outbox o JOIN event e ON e.id=o.event
+     WHERE o.state='awaiting' AND o.session=? AND e.box=1 AND e.state='done' ORDER BY e.seq LIMIT 1`)
+      .get(session);
+    if (!row) return null;
+    const event = row.event as string;
+    const attempt = (row.attempts as number) + 1;
+    db.prepare("UPDATE delivery SET state='interrupted' WHERE event=? AND state='started'").run(
+      event,
+    );
+    db.prepare("UPDATE outbox SET attempts=? WHERE event=?").run(attempt, event);
+    db.prepare("INSERT INTO delivery(event,attempt,state,started) VALUES(?,?,'started',?)").run(
+      event,
+      attempt,
+      Date.now(),
+    );
+    return { event, attempt };
+  });
+  if (!next) return false;
+  const { event, attempt } = next;
+  function eligible() {
+    return (
+      authorized() &&
+      !!db
+        .prepare(
+          "SELECT 1 FROM outbox WHERE event=? AND session=? AND attempts=? AND state='awaiting'",
+        )
+        .get(event, session, attempt)
+    );
+  }
+  try {
+    return write(() => {
+      if (!eligible()) return false;
+      db.prepare("INSERT INTO visible(event,delivered) VALUES(?,?)").run(event, Date.now());
+      beforeVisible?.();
+      if (!eligible()) throw Error("delivery lost");
+      db.prepare("UPDATE outbox SET state='delivered' WHERE event=?").run(event);
+      db.prepare(
+        "UPDATE delivery SET state='delivered',finished=? WHERE event=? AND attempt=?",
+      ).run(Date.now(), event, attempt);
+      return true;
+    });
+  } catch {
+    // On a lost COMMIT acknowledgement the durable 'delivered' row wins.
+    return write(() => {
+      if (!eligible()) return false;
+      db.prepare(
+        `UPDATE outbox SET failures=failures+1,state=CASE WHEN failures>=2 THEN 'failed' ELSE 'awaiting' END WHERE event=?`,
+      ).run(event);
+      db.prepare("UPDATE delivery SET state='failed',finished=? WHERE event=? AND attempt=?").run(
+        Date.now(),
+        event,
+        attempt,
+      );
+      return false;
+    });
+  }
+}

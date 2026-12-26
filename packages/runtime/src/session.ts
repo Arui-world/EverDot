@@ -1,0 +1,270 @@
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+  Harness,
+  SessionFailed,
+  type SettledSubmissionRecord,
+  createRegistry,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { acquireWriter } from "../../worker/src/writer.js";
+import type { Store, Claim, Consumer } from "../../worker/src/inbox.js";
+import { attempts, localModel, type Execution } from "./model.js";
+import { qwen, qwenProvider } from "./qwen.js";
+
+// Only this module ever obtains writable SDK handles. No caller supplies a file name.
+export function inspectSession(store: Store, worker: Consumer, job: Claim) {
+  return access(store, worker, job);
+}
+const reopen = Symbol("reopen");
+class ControlWriteFailure extends Error {}
+
+// A rolled-back control write says nothing about the Pi Session. Preserve the
+// original exception across the receipt retry, without freezing the Inbox.
+function controlWrite(store: Store, check: () => void, change: () => void) {
+  try {
+    store.write(() => {
+      check();
+      change();
+      check();
+    });
+  } catch (cause) {
+    throw new ControlWriteFailure("control write failed", { cause });
+  }
+}
+
+export async function execute(store: Store, worker: Consumer, job: Claim, options: Execution) {
+  const result = await access(store, worker, job, options, true);
+  // A failed storage call seals the Pi Session. Only reopen after close and release succeeded.
+  return result === reopen ? access(store, worker, job, options) : result;
+}
+async function access(
+  store: Store,
+  worker: Consumer,
+  job: Claim,
+  options?: Execution,
+  canReopen = false,
+) {
+  const writer = acquireWriter(store, worker, job);
+  if (!writer) return null;
+  let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
+  let harness: Harness | undefined;
+  let closing: Promise<void> | undefined;
+  try {
+    writer.check();
+    storage = await openNodeSqliteStorage(writer.path);
+    writer.check();
+    const models = createModels();
+    const audit = attempts(store, job, writer.check, () => {
+      // Seal Pi synchronously before it can commit an audit failure as unanswered.
+      // Joining here would wait for this very provider. The finally block joins instead.
+      if (harness && !closing) {
+        closing = harness.close(ctx);
+        void closing.catch(() => console.warn("session_close_failed"));
+      }
+    });
+    const model = options?.qwen ? qwen : { provider: "faux", modelId: "faux-1" };
+    if (options?.qwen) {
+      models.setProvider(qwenProvider(audit, job, writer.check, options.qwen));
+    } else {
+      const faux = fauxProvider();
+      models.setProvider(faux.provider);
+      if (options) {
+        const respond = localModel(audit, job, options);
+        faux.setResponses([
+          async (...args) => {
+            const response = await respond(...args);
+            await options.barrier?.("returned");
+            return response;
+          },
+        ]);
+      }
+    }
+    harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry: createRegistry(),
+        settings: { retry: { enabled: !options?.qwen, maxRetries: 1, baseDelayMs: 10 } },
+        onReport: () => console.warn("session_report"),
+      },
+      ctx,
+    );
+    writer.check();
+    const root = await harness.root(ctx, {
+      agent: { model },
+      init: async (tx, id) => {
+        await tx.appendEntry(id, { kind: "everdot.binding", data: store.session });
+      },
+    });
+    writer.check();
+    const view = await harness.inspect(ctx);
+    if (options) {
+      const { db } = store;
+      function review() {
+        return worker.settle(job, "review", "reconcile", () => writer?.check());
+      }
+      const first = await root.entries({ order: "ascending" }, 10, undefined, ctx);
+      const agent = await root.agent(ctx);
+      if (
+        agent.model?.provider !== model.provider ||
+        agent.model.modelId !== model.modelId ||
+        agent.tools.length ||
+        agent.callable.length
+      )
+        return review();
+      const binding = first.items.find((e) => e.kind === "everdot.binding");
+      if (binding?.data !== store.session) return review();
+      const prior = db
+        .prepare(
+          "SELECT id,submission FROM event WHERE submission IS NOT NULL AND seq<(SELECT seq FROM event WHERE id=?) ORDER BY seq DESC LIMIT 1",
+        )
+        .get(job.id);
+      if (
+        prior &&
+        (await storage.submissionByRequest(root.id, prior.id as string, ctx))?.id !==
+          prior.submission
+      )
+        return review();
+      controlWrite(store, writer.check, () => {
+        db.prepare(
+          "UPDATE attempt SET state='interrupted',finished=? WHERE event=? AND state='started'",
+        ).run(Date.now(), job.id);
+        if (db.prepare("SELECT 1 FROM attempt WHERE event=? AND state='started'").get(job.id))
+          throw Error("attempt recovery incomplete");
+      });
+      let expected = job.submission;
+      let completed: SettledSubmissionRecord;
+      for (let pass = 0; ; pass++) {
+        writer.check();
+        const saved = await storage.submissionByRequest(root.id, job.id, ctx);
+        if (expected !== null && saved?.id !== expected) return review();
+        const mapped = db
+          .prepare("SELECT submission FROM event WHERE id=?")
+          .get(job.id)?.submission;
+        if (mapped !== null && mapped !== saved?.id) return review();
+        if (
+          options.qwen &&
+          pass === 0 &&
+          saved?.status !== "done" &&
+          db.prepare("SELECT 1 FROM attempt WHERE event=?").get(job.id)
+        )
+          return review();
+        if (saved && (saved.type !== "input" || saved.status === "queued")) return review();
+        if (saved?.entry) {
+          const message = (await storage.entry(root.id, saved.entry, ctx))?.entry.model?.[0];
+          if (!message || message.role !== "user") return review();
+          const text =
+            typeof message.content === "string"
+              ? message.content
+              : message.content[0]?.type === "text"
+                ? message.content[0].text
+                : null;
+          if (text !== job.input) return review();
+        }
+        const snapshot = pass ? await harness.inspect(ctx) : view;
+        if (snapshot.submissions.some((s) => s.requestId !== job.id)) return review();
+        if (
+          !saved &&
+          (snapshot.tasks.length || db.prepare("SELECT 1 FROM attempt WHERE event=?").get(job.id))
+        )
+          return review();
+        controlWrite(store, writer.check, () => {
+          const result = db
+            .prepare("UPDATE run SET phase=? WHERE id=?")
+            .run(saved?.status ?? "submit", job.run);
+          if (result.changes !== 1) throw Error("phase not recorded");
+        });
+        writer.check();
+        try {
+          const submission = saved
+            ? await harness.submission(saved.id, ctx)
+            : await root.submit(
+                { type: "input", requestId: job.id, content: job.input, whenBusy: "reject" },
+                ctx,
+              );
+          if (!submission) return review();
+          expected = submission.id;
+          await options.barrier?.("submitted");
+          controlWrite(store, writer.check, () => {
+            if (
+              db
+                .prepare(
+                  "UPDATE event SET submission=? WHERE id=? AND (submission IS NULL OR submission=?)",
+                )
+                .run(submission.id, job.id, submission.id).changes !== 1
+            )
+              throw Error("mapping conflict");
+          });
+          writer.check();
+          if (saved?.status === "placed") harness.resume();
+          completed = await submission.wait(ctx);
+          break;
+        } catch (error) {
+          // A lost receipt does not prove absence. Re-read the original request and
+          // its input before attaching to it or making a single same-key resubmit.
+          if (closing || pass || error instanceof SessionFailed) throw error;
+          writer.check();
+        }
+      }
+      writer.check();
+      if (completed.type !== "input" || completed.requestId !== job.id) return review();
+      if (completed.status !== "done") {
+        if (options.qwen) return review();
+        const last = db
+          .prepare("SELECT state FROM attempt WHERE event=? ORDER BY id DESC LIMIT 1")
+          .get(job.id);
+        const used = db.prepare("SELECT count(*) n FROM attempt WHERE event=?").get(job.id)
+          ?.n as number;
+        const modelFailed = last?.state === "failed" || last?.state === "timeout";
+        const exhausted = used >= 2 || Date.now() >= job.created + 1800000;
+        if (!modelFailed && !exhausted) return review();
+        return worker.settle(
+          job,
+          "failed",
+          modelFailed ? "generation_failed" : "budget_exhausted",
+          writer.check,
+        );
+      }
+      const entry = (await storage.entry(root.id, completed.answer, ctx))?.entry;
+      const answer = entry?.model?.[0];
+      if (
+        !entry?.byTaskId ||
+        answer?.role !== "assistant" ||
+        answer.content.length !== 1 ||
+        answer.content[0]?.type !== "text"
+      )
+        return review();
+      const text = answer.content[0].text;
+      const task = entry.byTaskId;
+      await options.barrier?.("settled");
+      return worker.settle(job, "done", null, () => {
+        writer.check();
+        db.prepare("UPDATE event SET task=? WHERE id=?").run(task, job.id);
+        options.publish(text);
+        writer.check();
+      });
+    }
+    return { generation: writer.generation, conversation: root.id, active: view.tasks.length };
+  } catch (error) {
+    if (error instanceof ControlWriteFailure) throw error.cause;
+    // An unreadable Session cannot establish the outcome of an earlier submission.
+    // Only the still-current owner may stop the queue for reconciliation.
+    if (!closing && options && worker.current(job)) {
+      if (canReopen && harness) {
+        closing = harness.close(ctx);
+        await closing;
+        if ((await harness.closed).kind === "failed") return reopen;
+      }
+      worker.settle(job, "review", "session_unavailable", writer.check);
+    }
+    throw error;
+  } finally {
+    // A rejected close deliberately skips release. A new process may retry after exit.
+    if (closing) await closing;
+    else if (harness) await harness.close(ctx);
+    else if (storage) await storage.close(ctx);
+    writer.release();
+  }
+}
