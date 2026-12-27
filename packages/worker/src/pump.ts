@@ -1,5 +1,6 @@
 import { consumer, scanner, type Store, type Claim, type Consumer } from "./inbox.js";
 import { dispatch, enqueue } from "./outbox.js";
+import { diagnostic } from "./log.js";
 
 type Execute = (
   store: Store,
@@ -10,7 +11,10 @@ type Execute = (
 
 export function startWorker(store: Store, execute: Execute) {
   const w = consumer(store);
+  let startup = true;
   const loop = scanner(async () => {
+    const complete = store.approvals?.reconcile(startup);
+    if (complete !== false) startup = false;
     // Finish older deliveries even if the next Session cannot be opened.
     dispatch(store);
     const job = w.claim();
@@ -20,7 +24,7 @@ export function startWorker(store: Store, execute: Execute) {
         if (!w.renew(job)) clearInterval(timer);
       } catch {
         clearInterval(timer);
-        console.warn("renew_failed");
+        diagnostic(store, job.id, "renew_failed");
       }
     }, 5000);
     try {

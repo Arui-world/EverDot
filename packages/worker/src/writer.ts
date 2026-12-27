@@ -6,11 +6,9 @@ import type { Claim, Consumer, Store } from "./inbox.js";
 // Strong references keep a failed close quarantined until the owning process exits.
 const held = new Set<DatabaseSync>();
 
-export function acquireWriter(store: Store, worker: Consumer, job: Claim) {
-  const { db, session, write } = store;
+function isolate(db: DatabaseSync, session: string) {
   const file = db.location();
-  if (!file || !belongsTo(worker, store) || !worker.current(job) || !store.authorized())
-    throw Error("invalid claim");
+  if (!file || !/^[-a-f0-9]{36}$/.test(session)) throw Error("invalid claim");
   const base = join(dirname(file), session);
   const lock = new DatabaseSync(`${base}.lock.db`);
   try {
@@ -20,6 +18,27 @@ export function acquireWriter(store: Store, worker: Consumer, job: Claim) {
     if ((e as { errcode?: number }).errcode === 5) return null;
     throw e;
   }
+  return { lock, base };
+}
+
+// Only the host mutex. No SDK storage, session handle or writer generation.
+export function isolatedCheck(db: DatabaseSync, session: string, check: () => void) {
+  const host = isolate(db, session);
+  if (!host) return false;
+  try {
+    check();
+    return true;
+  } finally {
+    host.lock.close();
+  }
+}
+export function acquireWriter(store: Store, worker: Consumer, job: Claim) {
+  const { db, session, write } = store;
+  if (!belongsTo(worker, store) || !worker.current(job) || !store.authorized())
+    throw Error("invalid claim");
+  const host = isolate(db, session);
+  if (!host) return null;
+  const { lock, base } = host;
   try {
     const generation = write(() => {
       if (!worker.current(job) || !store.authorized()) throw Error("invalid claim");
@@ -29,6 +48,7 @@ export function acquireWriter(store: Store, worker: Consumer, job: Claim) {
       RETURNING generation`)
         .get(session, job.run);
       if (!next) throw Error("writer unavailable");
+      store.approvals?.audit(job.id, job.run, "worker", `writer_acquired:${next.generation}`);
       return next.generation as number;
     });
     held.add(lock);

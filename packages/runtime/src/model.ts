@@ -12,6 +12,7 @@ export type Execution = {
   timeoutMs?: number;
   barrier?: (point: string) => Promise<void>;
   publish: (result: string) => undefined;
+  checkpoint?: (point: string) => void;
 };
 
 // Keep storage/ownership failures outside the provider's model-error path.

@@ -9,10 +9,16 @@ type Inbox = {
   authorized(): boolean;
 };
 
-export function privateApi(inbox: Inbox, token: string, wake: () => void) {
+export function privateApi(
+  inbox: Inbox,
+  token: string,
+  wake: () => void,
+  approvals?: (app: Hono) => void,
+) {
   const expected = Buffer.from(`Bearer ${token}`);
   const app = new Hono();
   app.onError((_, c) => c.json({ error: "unavailable" }, 503));
+  approvals?.(app);
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     const raw = Buffer.from(c.req.header("authorization") ?? "");

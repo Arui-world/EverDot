@@ -14,7 +14,9 @@ test("AC01.1 migrate v1 pending event and restore a stopped full-directory backu
   const input = { key: "hello", text: "hello" };
   const first = s.accept(input);
   // Recreate the first control schema before worker state, preserving the original binding.
-  s.db.exec(`DROP VIEW messages; DROP TABLE visible; DROP TABLE delivery; DROP TABLE outbox;
+  s.db.exec(`DROP TRIGGER authority_change; DROP TABLE diagnostic; DROP TABLE audit;
+ DROP TABLE decision; DROP TABLE effect; DROP TABLE approval; DROP TABLE intent; DROP TABLE installation;
+ DROP VIEW messages; DROP TABLE visible; DROP TABLE delivery; DROP TABLE outbox;
  DROP TABLE attempt; ALTER TABLE event DROP COLUMN task;
  DROP TABLE writer; DROP TABLE run; DROP TABLE inbox; PRAGMA user_version=1;`);
   s.db.close();
@@ -22,7 +24,7 @@ test("AC01.1 migrate v1 pending event and restore a stopped full-directory backu
   connections.add(migrated.db);
   assert.equal(migrated.session, s.session);
   assert.equal(migrated.read()[0].id, first.id);
-  assert.equal(migrated.db.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(migrated.db.prepare("PRAGMA user_version").get().user_version, 6);
   const w = consumer(migrated);
   const job = w.claim();
   await execute(migrated, w, job, { publish: (text) => enqueue(migrated, job, text) });

@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { readdirSync, lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { migrate } from "./schema6.js";
+import { ledger } from "../../../packages/worker/src/ledger.js";
+import { vault, type Keys } from "../../../packages/evidence/src/vault.js";
+import { policy } from "../../../packages/core/src/approval.js";
 import { admission, type Message } from "../../../packages/core/src/message.js";
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -12,6 +17,20 @@ export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   } catch (err) {
     if (db.isTransaction) db.exec("ROLLBACK");
     throw err;
+  }
+}
+
+export function checkKeyRing(db: DatabaseSync, current: Record<string, string>, register: boolean) {
+  const trusted = JSON.parse(
+    db.prepare("SELECT keys FROM installation WHERE id=1").get()?.keys as string,
+  );
+  for (const [id, value] of Object.entries(trusted)) {
+    if (!Object.hasOwn(current, id) || current[id] !== value) throw Error("missing or changed key");
+  }
+  if (register) {
+    db.prepare("UPDATE installation SET keys=? WHERE id=1").run(JSON.stringify(current));
+  } else if (Object.keys(current).length !== Object.keys(trusted).length) {
+    throw Error("unregistered key");
   }
 }
 
@@ -31,7 +50,15 @@ const schema = `
  CREATE INDEX waiting ON event(box,seq) WHERE state NOT IN ('done','failed');
  PRAGMA user_version=1;`;
 
-export type Config = { dir: string; token: string; principal: string; dot: string; chat: string };
+export type Config = {
+  dir: string;
+  token: string;
+  principal: string;
+  dot: string;
+  chat: string;
+  keys?: Keys;
+  auditor?: { token: string; expires: number; content: boolean; session: string };
+};
 export function openControl(config: Config) {
   const { dir, token, principal, dot, chat } = config;
   if (
@@ -44,6 +71,16 @@ export function openControl(config: Config) {
   )
     throw Error("Invalid private configuration");
   const verifier = createHash("sha256").update(token).digest("hex");
+  const objects = config.keys ? vault(dir, config.keys) : undefined;
+  if (objects) {
+    const names = readdirSync(dir);
+    if (names.length && !names.includes("control.db"))
+      throw Error("private directory is not empty");
+    if (names.includes("control.db")) {
+      const stat = lstatSync(join(dir, "control.db"));
+      if (!stat.isFile() || stat.nlink !== 1) throw Error("unsafe control file");
+    }
+  }
   const db = new DatabaseSync(join(dir, "control.db"));
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
@@ -54,7 +91,7 @@ export function openControl(config: Config) {
         db.prepare(
           "INSERT INTO binding(id,principal,dot,chat,session,verifier) VALUES(1,?,?,?,?,?)",
         ).run(principal, dot, chat, randomUUID(), verifier);
-      } else if (typeof version !== "number" || version < 1 || version > 5)
+      } else if (typeof version !== "number" || version < 1 || version > 6)
         throw Error("Incompatible control database");
       if (version === 0 || version === 1)
         db.exec(`
@@ -104,11 +141,18 @@ export function openControl(config: Config) {
           LEFT JOIN outbox o ON e.id=o.event AND o.session=b.session
           LEFT JOIN visible v ON o.event=v.event;
         PRAGMA user_version=5;`);
+      if (version < 6) migrate(db, version === 0, !!objects);
+      if (
+        db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode !==
+        (objects ? policy : "readonly")
+      )
+        throw Error("mode mismatch");
       const row = db
         .prepare(
           "SELECT session FROM binding WHERE id=1 AND principal=? AND dot=? AND chat=? AND verifier=?",
         )
         .get(principal, dot, chat, verifier);
+      if (objects) checkKeyRing(db, objects.identifiers, true);
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
@@ -150,10 +194,16 @@ export function openControl(config: Config) {
       db.exec("BEGIN");
       try {
         if (!authorized()) return null;
-        const select = "SELECT id,input,state,error,answer FROM messages WHERE box=1";
+        const select = objects
+          ? `SELECT m.id,m.input,CASE WHEN x.status IN ('unknown','inflight') THEN x.status
+          WHEN a.state='pending' THEN 'waiting_approval' ELSE m.state END state,m.error,m.answer,
+          i.id approval,x.status effect,coalesce(o.state,'not_delivered') delivery
+          FROM messages m LEFT JOIN intent i ON i.event=m.id LEFT JOIN approval a ON a.id=i.id
+          LEFT JOIN effect x ON x.id=i.id LEFT JOIN outbox o ON o.event=m.id WHERE m.box=1`
+          : "SELECT id,input,state,error,answer FROM messages WHERE box=1";
         return id === undefined
-          ? db.prepare(`${select} ORDER BY seq`).all()
-          : db.prepare(`${select} AND id=?`).all(id);
+          ? db.prepare(`${select} ORDER BY ${objects ? "m.seq" : "seq"}`).all()
+          : db.prepare(`${select} AND ${objects ? "m.id" : "id"}=?`).all(id);
       } finally {
         db.exec("COMMIT");
       }
@@ -161,6 +211,7 @@ export function openControl(config: Config) {
     return {
       db,
       session,
+      approvals: objects ? ledger(db, (fn) => transaction(db, fn), session, objects) : undefined,
       authorized,
       accept,
       read,

@@ -1,6 +1,8 @@
 # EverDot
 
-面向长期委托的个人智能体。P1 开发中，见 [P1 进度](specs/p1-private-chat/report.md) 和[本机试用手册](docs/p1-local.md)。
+面向长期委托的个人智能体。P1 单机私聊链路已验收，见 [P1 验收记录](specs/p1-private-chat/report.md) 和[本机试用手册](docs/p1-local.md)。
+
+[P2 精确审批与副作用恢复](specs/p2-approval/report.md#验收与交接)已验收。默认禁用工具，审批写入仅限新建隔离实例，见[本机审批与恢复手册](docs/p2-local.md)。
 
 先读 [架构基线](docs/architecture.md)，再按任务阅读 [项目指令](AGENTS.md) 和 [开发流程](docs/development.md)。准备 Git 与 Node ≥ 22.19，在根目录运行 `node scripts/check.cjs` 和 `node --test tests/engineering.test.cjs`。无需安装 npm 包或提供私有文档、网络和密钥。
 
