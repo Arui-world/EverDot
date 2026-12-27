@@ -9,6 +9,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { acquireWriter } from "../../worker/src/writer.js";
+import { gateway, privateModel } from "./gateway.js";
+import { toolName } from "../../core/src/approval.js";
+import { diagnostic } from "../../worker/src/log.js";
 import type { Store, Claim, Consumer } from "../../worker/src/inbox.js";
 import { attempts, localModel, type Execution } from "./model.js";
 import { qwen, qwenProvider } from "./qwen.js";
@@ -55,13 +58,18 @@ async function access(
     writer.check();
     storage = await openNodeSqliteStorage(writer.path);
     writer.check();
+    if (store.approvals && options?.qwen) throw Error("private mode is local");
+    const gate =
+      store.approvals && options
+        ? gateway(store.approvals, job, writer.check, () => harness, storage, options)
+        : undefined;
     const models = createModels();
     const audit = attempts(store, job, writer.check, () => {
       // Seal Pi synchronously before it can commit an audit failure as unanswered.
       // Joining here would wait for this very provider. The finally block joins instead.
       if (harness && !closing) {
         closing = harness.close(ctx);
-        void closing.catch(() => console.warn("session_close_failed"));
+        void closing.catch(() => diagnostic(store, job.id, "session_close_failed"));
       }
     });
     const model = options?.qwen ? qwen : { provider: "faux", modelId: "faux-1" };
@@ -71,23 +79,27 @@ async function access(
       const faux = fauxProvider();
       models.setProvider(faux.provider);
       if (options) {
-        const respond = localModel(audit, job, options);
-        faux.setResponses([
-          async (...args) => {
-            const response = await respond(...args);
-            await options.barrier?.("returned");
-            return response;
-          },
-        ]);
+        if (store.approvals)
+          faux.setResponses(Array(3).fill(privateModel(store.approvals, job, audit, options)));
+        else {
+          const respond = localModel(audit, job, options);
+          faux.setResponses([
+            async (...args) => {
+              const response = await respond(...args);
+              await options.barrier?.("returned");
+              return response;
+            },
+          ]);
+        }
       }
     }
     harness = await Harness.open(
       storage,
       {
         models,
-        registry: createRegistry(),
-        settings: { retry: { enabled: !options?.qwen, maxRetries: 1, baseDelayMs: 10 } },
-        onReport: () => console.warn("session_report"),
+        registry: gate?.registry ?? createRegistry(),
+        settings: { retry: { enabled: !options?.qwen && !gate, maxRetries: 1, baseDelayMs: 10 } },
+        onReport: () => diagnostic(store, job.id, "session_report"),
       },
       ctx,
     );
@@ -110,7 +122,12 @@ async function access(
       if (
         agent.model?.provider !== model.provider ||
         agent.model.modelId !== model.modelId ||
-        agent.tools.length ||
+        (gate
+          ? agent.tools.length !== 1 ||
+            agent.tools[0]?.name !== toolName ||
+            agent.extensions.length !== 1
+          : agent.tools.length) ||
+        agent.deferred.length ||
         agent.callable.length
       )
         return review();
@@ -198,8 +215,21 @@ async function access(
               throw Error("mapping conflict");
           });
           writer.check();
+          gate?.bind(submission.id);
           if (saved?.status === "placed") harness.resume();
-          completed = await submission.wait(ctx);
+          const result = gate ? await gate.wait(harness, submission) : await submission.wait(ctx);
+          if (!result) {
+            closing = harness.close(ctx);
+            await closing;
+            return worker.settle(job, "pending", null, () => {
+              writer.check();
+              db.prepare(
+                "UPDATE approval SET parked=1 WHERE id=(SELECT id FROM intent WHERE event=?)",
+              ).run(job.id);
+              db.prepare("UPDATE run SET phase='waiting_approval' WHERE id=?").run(job.run);
+            });
+          }
+          completed = result;
           break;
         } catch (error) {
           // A lost receipt does not prove absence. Re-read the original request and
@@ -209,6 +239,11 @@ async function access(
         }
       }
       writer.check();
+      const card = store.approvals?.byEvent(job.id);
+      if (card?.status === "unknown" || card?.status === "inflight")
+        return worker.settle(job, "pending", "unknown", writer.check);
+      if (card?.status === "confirmed") store.approvals?.verify(card);
+      if (card && (card.state === "pending" || card.state === "approved")) return review();
       if (completed.type !== "input" || completed.requestId !== job.id) return review();
       if (completed.status !== "done") {
         if (options.qwen) return review();
@@ -242,6 +277,7 @@ async function access(
       return worker.settle(job, "done", null, () => {
         writer.check();
         db.prepare("UPDATE event SET task=? WHERE id=?").run(task, job.id);
+        if (store.approvals) store.approvals.audit(job.id, job.run, "worker", "outbox");
         options.publish(text);
         writer.check();
       });

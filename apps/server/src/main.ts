@@ -3,6 +3,7 @@ import { serve } from "@hono/node-server";
 import { execute } from "../../../packages/runtime/src/session.js";
 import { startWorker } from "../../../packages/worker/src/pump.js";
 import { createApi } from "./api.js";
+import { reconcileExisting } from "./reconcile.js";
 
 function main() {
   const {
@@ -11,6 +12,19 @@ function main() {
     EVERDOT_MODEL: model,
     EVERDOT_PORT: portText = "3090",
   } = process.env;
+  const mode = process.env.EVERDOT_MODE ?? "readonly";
+  if (!dir || !isAbsolute(dir) || !["private", "readonly", "reconcile"].includes(mode))
+    throw Error("invalid mode");
+  const keys = mode !== "readonly" ? JSON.parse(process.env.EVERDOT_KEYS ?? "") : undefined;
+  if (mode !== "readonly" && !keys) throw Error("missing keys");
+  if (mode === "reconcile") {
+    reconcileExisting(dir, keys);
+    return;
+  }
+  const auditor =
+    mode === "private" && process.env.EVERDOT_AUDITOR
+      ? JSON.parse(process.env.EVERDOT_AUDITOR)
+      : undefined;
   const port = Number(portText);
   if (
     !dir ||
@@ -23,7 +37,7 @@ function main() {
   )
     throw Error("invalid configuration");
   const { control, app } = createApi(
-    { dir, token, principal: "test_user", dot: "test_dot", chat: "private" },
+    { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys, auditor },
     () => loop.wake(),
   );
   const loop = startWorker(control, execute);

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
+import type { Ledger } from "./ledger.js";
 export type Store = {
+  approvals?: Ledger;
   db: DatabaseSync;
   session: string;
   authorized(): boolean;
@@ -35,6 +37,16 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
         )
         .get();
       if (!row || row.state === "review") return null;
+      if (store.approvals) {
+        const card = store.approvals.byEvent(row.id as string);
+        if (
+          card &&
+          (card.status === "inflight" ||
+            card.status === "unknown" ||
+            (card.parked && card.state === "pending" && clock() < card.expires))
+        )
+          return null;
+      }
       const until = elapsed() + ttl;
       const now = clock();
       const lease = db
@@ -107,7 +119,7 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
   // Run the caller's synchronous writes and release the inbox in one short transaction.
   function settle(
     job: Claim,
-    state: "done" | "failed" | "review",
+    state: "done" | "failed" | "review" | "pending",
     error: string | null,
     save: () => void,
   ) {

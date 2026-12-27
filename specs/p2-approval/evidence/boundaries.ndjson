@@ -1,0 +1,7 @@
+{"branch":"c1_lock","hits":1,"extraCalls":0,"extraEffects":0}
+{"branch":"log_lock","hits":1,"signal":"SIGKILL","used":10000000,"dropped":1,"omitted":1,"extraCalls":0,"extraEffects":0}
+{"branch":"duplicate_parallel","hits":2,"extraCalls":0,"extraEffects":0}
+{"branch":"duplicate_sequential","hits":2,"extraCalls":0,"extraEffects":0}
+{"branch":"forged_signal","hits":1,"extraCalls":0,"extraEffects":0,"control":{"calls":1,"effects":1}}
+{"branch":"tail_install","hits":1,"extraCalls":0,"extraEffects":0}
+{"branch":"tail_append","hits":1,"extraCalls":0,"extraEffects":0}
