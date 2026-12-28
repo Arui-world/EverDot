@@ -9,7 +9,7 @@ import { recoverRequests } from "../../worker/src/goal-billing.js";
 import { goalModel } from "./goal-model.js";
 import { contextFor, privateStep } from "../../core/src/goal.js";
 import { live, paused, getGoal } from "../../worker/src/goals.js";
-import { manifest, finishGoal } from "../../worker/src/goal-results.js";
+import { manifest, finishGoal, verifyArtifact } from "../../worker/src/goal-results.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -89,7 +89,7 @@ async function access(
       if (!goal || !live(store.db, job)) throw Error("inactive goal");
       manifest(store, goal, p.ordinal - 1);
       validateMarker(mapping, store.session, job.id, p.id, p.ordinal);
-      await verifyHistory(store, job, writer.path, writer.check);
+      verifyHistory(store, job, writer.check);
       writer.check();
       options?.checkpoint?.("mapping");
       storage = await openGoalStorage(
@@ -385,10 +385,12 @@ async function access(
       const text = answer.content[0].text;
       const task = entry.byTaskId;
       await options.barrier?.("settled");
+      const artifact = p && privateStep(p) ? verifyArtifact(store, job.id, p.spec) : undefined;
       return worker.settle(job, "done", null, () => {
         writer.check();
         db.prepare("UPDATE event SET task=? WHERE id=?").run(task, job.id);
-        if (p) finishGoal(store, job, Number(completed.answer), task, text, options.publish);
+        if (p)
+          finishGoal(store, job, Number(completed.answer), task, text, options.publish, artifact);
         else {
           if (store.approvals) store.approvals.audit(job.id, job.run, "worker", "outbox");
           options.publish(text);

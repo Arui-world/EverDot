@@ -96,6 +96,11 @@ try {
   const click = (name) => page.getByRole("button", { name, exact: true }).click();
   await create(page, "每周项目跟进", 2);
   await page.getByText("已安排", { exact: true }).first().waitFor();
+  await click("暂停");
+  await page.locator("#details").getByText("已暂停", { exact: true }).waitFor();
+  assert.equal(await page.locator("#list .chosen em").textContent(), "已暂停");
+  await click("恢复");
+  await page.getByRole("button", { name: "暂停", exact: true }).waitFor();
   await page.context().close();
   await stop();
   url = await boot();

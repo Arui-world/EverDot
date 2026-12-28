@@ -7,7 +7,7 @@ import { contextFor, answerFor, costCeiling, fits, privateStep } from "../../cor
 import { toolName } from "../../core/src/approval.js";
 import { hash } from "../../evidence/src/vault.js";
 import type { Claim, Store } from "../../worker/src/inbox.js";
-import { live, observe, stopGoal } from "../../worker/src/goals.js";
+import { live, observe, sameGrant, stopGoal } from "../../worker/src/goals.js";
 import type { Execution } from "./model.js";
 
 import { settle, type Charge } from "../../worker/src/goal-billing.js";
@@ -95,7 +95,9 @@ export function localRequest(
         .get(id, job.run, job.id)
     )
       throw Error("reservation mismatch");
-    if (eligible()) return true;
+    // This stack still owns the single-use handoff. A withdrawn grant invalidates
+    // writer.check(), but cannot make a call that we have not entered ambiguous.
+    if (sameGrant(db, job.id) && eligible()) return true;
     settle(store, read(), "void");
     return false;
   }
@@ -170,7 +172,10 @@ export function goalModel(
         writer,
         hash(JSON.stringify([input, expected])),
         ceiling,
-        () => ({ receipt: expected, cost: 0 }),
+        () => {
+          options.goalInputDigests?.push(hash(input));
+          return { receipt: expected, cost: 0 };
+        },
         options.checkpoint,
       );
       if (receipt !== expected) throw Error("answer mismatch");

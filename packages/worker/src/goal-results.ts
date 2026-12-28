@@ -11,7 +11,16 @@ import {
 } from "../../core/src/goal.js";
 import { hash } from "../../evidence/src/vault.js";
 import type { Claim, Store } from "./inbox.js";
-import { getGoal, live, observe, sameGrant, scheduleNext, type GoalRow } from "./goals.js";
+import {
+  getGoal,
+  live,
+  observe,
+  sameGrant,
+  scheduleNext,
+  GoalEvidenceConflict,
+  GoalInactive,
+  type GoalRow,
+} from "./goals.js";
 
 export function records(store: Store, id: string) {
   return store.db
@@ -34,12 +43,78 @@ function proof(
     JSON.stringify([1, p.id, p.ordinal, event, due, created, submission, task, answer, text]),
   );
 }
+
+// Only the control rows are read again inside the transaction. No file or Pi
+// access is allowed there. Bind the result to the exact records and receipt.
+type Evidence = { revision: number; sources: string; artifact?: string };
+export function verifyArtifact(store: Store, event: string, spec: GoalSpec) {
+  if (store.db.isTransaction || !sameGrant(store.db, event)) throw Error("invalid evidence scope");
+  const card = store.approvals?.byEvent(event);
+  if (!card || store.approvals?.verify(card).text !== spec.text)
+    throw new GoalEvidenceConflict("unverified artifact");
+  return hash(JSON.stringify(card));
+}
+function prepareEvidence(store: Store, g: GoalRow): Evidence | undefined {
+  if (store.db.isTransaction) throw Error("evidence inside transaction");
+  try {
+    const rows = records(store, g.id);
+    for (const row of rows) store.verifyOriginal(row);
+    const effect = store.db
+      .prepare(`SELECT s.event FROM goal_step s JOIN intent i ON i.event=s.event
+      JOIN effect x ON x.id=i.id WHERE s.goal=? AND x.status='confirmed'`)
+      .get(g.id);
+    const artifact = effect
+      ? verifyArtifact(store, String(effect.event), JSON.parse(g.spec))
+      : undefined;
+    return { revision: g.revision, sources: hash(JSON.stringify(rows)), artifact };
+  } catch {
+    return undefined;
+  }
+}
+export function prepareViews(store: Store, id: string | null, messages: boolean) {
+  const result = new Map<string, Evidence | undefined>();
+  if (!store.authorized()) return result;
+  const scope = messages
+    ? "EXISTS(SELECT 1 FROM goal_delivery d JOIN visible v ON v.event=d.event WHERE d.goal=g.id AND d.authority=g.authority AND (? IS NULL OR d.event=?))"
+    : "(? IS NULL OR g.id=?)";
+  const goals = store.db
+    .prepare(`SELECT g.* FROM goal g JOIN installation i ON g.authority=i.authority
+    JOIN binding b ON g.session=b.session AND g.dot=b.dot AND g.principal=b.principal AND g.chat=b.chat
+    WHERE b.enabled=1 AND ${scope}`)
+    .all(id, id) as GoalRow[];
+  for (const g of goals) result.set(g.id, prepareEvidence(store, g));
+  return result;
+}
+export function prepareDelivery(store: Store, event: string) {
+  if (!store.authorized() || !sameGrant(store.db, event)) return;
+  const g = store.db
+    .prepare("SELECT g.* FROM goal g JOIN goal_step s ON s.goal=g.id WHERE s.event=?")
+    .get(event) as GoalRow | undefined;
+  if (g) return prepareEvidence(store, g);
+}
+
+function checkedManifest(store: Store, g: GoalRow, expected: number, evidence?: Evidence) {
+  const rows = records(store, g.id);
+  if (
+    !evidence ||
+    evidence.revision !== g.revision ||
+    evidence.sources !== hash(JSON.stringify(rows))
+  )
+    throw new GoalEvidenceConflict("original evidence unavailable");
+  return manifest(store, g, expected, evidence.artifact, rows);
+}
 // Rebuild from the frozen definition and the ordered evidence. Do not use
 // the model's text as the message to publish.
-export function manifest(store: Store, g: GoalRow, expected: number) {
+export function manifest(
+  store: Store,
+  g: GoalRow,
+  expected: number,
+  artifact?: string,
+  items = records(store, g.id),
+) {
   const spec = JSON.parse(g.spec) as GoalSpec;
-  const items = records(store, g.id);
-  if (items.length !== expected || expected > spec.count) throw Error("incomplete progress");
+  if (items.length !== expected || expected > spec.count)
+    throw new GoalEvidenceConflict("incomplete progress");
   let previous: string | null = null,
     confirmation: string | null = null;
   const list = [];
@@ -74,7 +149,7 @@ export function manifest(store: Store, g: GoalRow, expected: number) {
         (p.ordinal < g.ordinal || g.state === "completed")) ||
       s.phase !== "mapped"
     )
-      throw Error("evidence mismatch");
+      throw new GoalEvidenceConflict("evidence mismatch");
     previous = digest;
     confirmation = s.confirmed as string | null;
     let target: string | null = null;
@@ -89,9 +164,10 @@ export function manifest(store: Store, g: GoalRow, expected: number) {
           .prepare(`SELECT 1 FROM decision WHERE id=? AND authority=? AND principal=? AND digest=?
           AND action='approve' AND at>=? AND at<? AND revision=?`)
           .get(i.id, g.authority, i.principal, i.digest, i.created, i.expires, i.revision - 2) ||
-        store.approvals?.verify(i).text !== spec.text
+        i.status !== "confirmed" ||
+        artifact !== hash(JSON.stringify(i))
       )
-        throw Error("unverified artifact");
+        throw new GoalEvidenceConflict("unverified artifact");
       target = i.target;
     }
     list.push([s.ordinal, s.event, digest, confirmation, target]);
@@ -106,18 +182,19 @@ export function finishGoal(
   task: number,
   text: string,
   publish: (result: string) => undefined,
+  artifact?: string,
 ) {
   const { db } = store,
     p = job.goal;
   const now = Date.now();
+  if (!live(db, job, now)) throw new GoalInactive("stopped");
   if (
     !p ||
     !db.isTransaction ||
-    !live(db, job, now) ||
     job.input !== contextFor(p) ||
     text !== answerFor(p, hash(job.input))
   )
-    throw Error("invalid completion");
+    throw new GoalEvidenceConflict("invalid completion");
   observe(db, now);
   const g = getGoal(db, p.id);
   if (
@@ -130,11 +207,11 @@ export function finishGoal(
       .prepare("SELECT 1 FROM goal_request WHERE event=? AND state='settled' AND receipt=?")
       .get(job.id, text)
   )
-    throw Error("unsettled");
+    throw new GoalEvidenceConflict("unsettled");
   const s = db
     .prepare("SELECT s.due,e.submission FROM goal_step s JOIN event e ON e.id=s.event WHERE e.id=?")
     .get(job.id);
-  if (!s?.submission) throw Error("missing submission");
+  if (!s?.submission) throw new GoalEvidenceConflict("missing submission");
   const digest = proof(
     p,
     job.id,
@@ -152,7 +229,7 @@ export function finishGoal(
       )
       .run(answer, text, digest, now, job.id).changes !== 1
   )
-    throw Error("record conflict");
+    throw new GoalEvidenceConflict("record conflict");
   if (p.ordinal < p.spec.count) {
     manifest(store, g, p.ordinal);
     if (p.spec.confirmBetween) {
@@ -162,9 +239,9 @@ export function finishGoal(
     } else scheduleNext(db, g, now);
     return;
   }
-  const list = manifest(store, g, p.spec.count);
+  const list = manifest(store, g, p.spec.count, artifact);
   const body = summary(p.spec);
-  if (!live(db, job)) throw Error("expired");
+  if (!live(db, job)) throw new GoalInactive("expired");
   db.prepare("UPDATE goal SET state='completed',revision=revision+1,changed=? WHERE id=?").run(
     now,
     p.id,
@@ -181,7 +258,7 @@ export function finishGoal(
     "INSERT INTO audit(event,run,actor,kind,at) VALUES(?,?,'worker','goal_completed',?)",
   ).run(job.id, job.run, now);
 }
-export function deliveryAllowed(store: Store, event: string) {
+export function deliveryAllowed(store: Store, event: string, evidence?: Evidence) {
   const { db } = store;
   const d = db
     .prepare(
@@ -195,7 +272,7 @@ export function deliveryAllowed(store: Store, event: string) {
     if (g && g.authority === d.authority && sameGrant(db, event)) {
       reason = "blocked_integrity";
       const spec = JSON.parse(g.spec) as GoalSpec;
-      const list = manifest(store, g, spec.count);
+      const list = checkedManifest(store, g, spec.count, evidence);
       if (
         g.state === "completed" &&
         d.destination === g.id &&
@@ -221,7 +298,7 @@ export function deliveryAllowed(store: Store, event: string) {
   );
   return false;
 }
-export function goalView(store: Store, g: GoalRow) {
+export function goalView(store: Store, g: GoalRow, evidence?: Evidence) {
   const { db } = store;
   const delivery = db
     .prepare(
@@ -257,7 +334,7 @@ export function goalView(store: Store, g: GoalRow) {
   try {
     if (n < g.ordinal - 1 || (g.state === "waiting_input" && n !== g.ordinal))
       throw Error("missing record");
-    const list = manifest(store, g, g.state === "completed" ? spec.count : n);
+    const list = checkedManifest(store, g, g.state === "completed" ? spec.count : n, evidence);
     if (
       g.state === "completed" &&
       (!delivery ||
@@ -269,7 +346,7 @@ export function goalView(store: Store, g: GoalRow) {
       integrity = false;
     if (last?.evidence) {
       const card = store.approvals?.byEvent(String(last.event));
-      if (!card || store.approvals?.verify(card).text !== spec.text) integrity = false;
+      if (!card || evidence?.artifact !== hash(JSON.stringify(card))) integrity = false;
     }
     if (delivery && delivery.answer !== summary(spec)) integrity = false;
   } catch {

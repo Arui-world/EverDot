@@ -33,6 +33,8 @@ export type GoalRow = {
   reserved: number;
 };
 export type Work = Progress & { generation: number; deadline: number; until: number };
+export class GoalEvidenceConflict extends Error {}
+export class GoalInactive extends Error {}
 export function getGoal(db: DatabaseSync, id: string) {
   return db.prepare("SELECT * FROM goal WHERE id=?").get(id) as GoalRow | undefined;
 }
@@ -191,7 +193,8 @@ export function command(store: Store, body: GoalSpec | Action, target?: string, 
   });
 }
 
-// One scan can only materialize the current ordinal. There is no catch-up loop.
+// Drain the due set in short transactions. Keep one cutoff for this scan,
+// but start each event's budget at its actual admission time.
 export function tick(store: Store, at?: number) {
   const { db } = store;
   if (
@@ -200,57 +203,65 @@ export function tick(store: Store, at?: number) {
       .get()
   )
     return 0;
-  return store.write(() => {
-    if (!store.authorized()) return 0;
-    const now = at ?? Date.now();
-    observe(db, now);
-    db.prepare(`UPDATE approval SET state='expired',revision=revision+1 WHERE state IN ('pending','approved') AND id IN
+  let count = 0;
+  const batchSize = 100;
+  let cutoff: number | undefined;
+  for (;;) {
+    const more = store.write(() => {
+      if (!store.authorized()) return false;
+      const now = at ?? Date.now();
+      observe(db, now);
+      if (cutoff === undefined) {
+        cutoff = now;
+        db.prepare(`UPDATE approval SET state='expired',revision=revision+1 WHERE state IN ('pending','approved') AND id IN
  (SELECT i.id FROM intent i JOIN goal_step s ON s.event=i.event WHERE i.expires<=?)`).run(now);
-    for (const row of db
-      .prepare(`SELECT s.goal FROM goal_step s JOIN goal g ON g.id=s.goal AND g.ordinal=s.ordinal
+        for (const row of db
+          .prepare(`SELECT s.goal FROM goal_step s JOIN goal g ON g.id=s.goal AND g.ordinal=s.ordinal
  WHERE s.record IS NULL AND s.deadline<=? AND g.state NOT IN ('completed','stopped','cancelled')`)
-      .all(now))
-      stopGoal(db, String(row.goal), "timeout", now);
-    let count = 0;
-    const due = db
-      .prepare(
-        "SELECT * FROM goal WHERE state='ready' AND due<=? AND authority=? ORDER BY due,id LIMIT 100",
-      )
-      .all(now, currentAuthority(db)) as GoalRow[];
-    for (const g of due) {
-      const spec = JSON.parse(g.spec) as GoalSpec;
-      if (g.runs >= spec.maxRuns || g.ordinal > spec.count) {
-        stopGoal(db, g.id, "runs", now);
-        continue;
+          .all(now))
+          stopGoal(db, String(row.goal), "timeout", now);
       }
-      const deadline = addTime(now, duration);
-      if (deadline === null) {
-        stopGoal(db, g.id, "time_overflow", now);
-        continue;
+      const due = db
+        .prepare(
+          "SELECT * FROM goal WHERE state='ready' AND due<=? AND authority=? ORDER BY due,id LIMIT ?",
+        )
+        .all(cutoff, currentAuthority(db), batchSize) as GoalRow[];
+      for (const g of due) {
+        const spec = JSON.parse(g.spec) as GoalSpec;
+        if (g.runs >= spec.maxRuns || g.ordinal > spec.count) {
+          stopGoal(db, g.id, "runs", now);
+          continue;
+        }
+        const deadline = addTime(now, duration);
+        if (deadline === null) {
+          stopGoal(db, g.id, "time_overflow", now);
+          continue;
+        }
+        const event = randomUUID(),
+          key = `goal/${g.id}/${String(g.ordinal).padStart(100, "0")}`;
+        db.prepare("INSERT INTO event(box,id,client_key,input,created) VALUES(1,?,?,?,?)").run(
+          event,
+          key,
+          contextFor(progress(db, g, g.ordinal)),
+          now,
+        );
+        db.prepare("INSERT INTO goal_step(event,goal,ordinal,due,deadline) VALUES(?,?,?,?,?)").run(
+          event,
+          g.id,
+          g.ordinal,
+          g.due,
+          deadline,
+        );
+        db.prepare("UPDATE goal SET due=NULL,revision=revision+1,changed=? WHERE id=?").run(
+          now,
+          g.id,
+        );
+        count++;
       }
-      const event = randomUUID(),
-        key = `goal/${g.id}/${String(g.ordinal).padStart(100, "0")}`;
-      db.prepare("INSERT INTO event(box,id,client_key,input,created) VALUES(1,?,?,?,?)").run(
-        event,
-        key,
-        contextFor(progress(db, g, g.ordinal)),
-        now,
-      );
-      db.prepare("INSERT INTO goal_step(event,goal,ordinal,due,deadline) VALUES(?,?,?,?,?)").run(
-        event,
-        g.id,
-        g.ordinal,
-        g.due,
-        deadline,
-      );
-      db.prepare("UPDATE goal SET due=NULL,revision=revision+1,changed=? WHERE id=?").run(
-        now,
-        g.id,
-      );
-      count++;
-    }
-    return count;
-  });
+      return due.length === batchSize;
+    });
+    if (!more) return count;
+  }
 }
 export function claimGoal(
   db: DatabaseSync,

@@ -56,15 +56,17 @@ export function client() {
       ? "权限已变更"
       : g.blocked
         ? "等待核查"
-        : g.state === "waiting_approval"
-          ? "等待审批"
-          : g.state === "waiting_input"
-            ? "等待确认"
-            : g.due
-              ? "已安排"
-              : g.state === "cancelled"
-                ? "已取消"
-                : g.label;
+        : g.state === "paused"
+          ? g.label
+          : g.state === "waiting_approval"
+            ? "等待审批"
+            : g.state === "waiting_input"
+              ? "等待确认"
+              : g.due
+                ? "已安排"
+                : g.state === "cancelled"
+                  ? "已取消"
+                  : g.label;
   const presence: Record<string, string> = {
     active: "执行中",
     blocked: "需核查",
@@ -186,7 +188,8 @@ export function client() {
         " 期 · " +
         (g.result === "record" ? "跟进记录" : "跟进记录与私有文本"),
     );
-    if (g.due) add(box, "p", `下次跟进 ${when(g.due)}`);
+    if (g.due != null)
+      add(box, "p", `${g.state === "paused" ? "暂停前计划" : "下次跟进"} ${when(g.due)}`);
     if (g.reason) add(box, "p", reason[g.reason] ?? g.reason);
     if (!g.integrity) add(box, "p", "记录或成果无法核验，已停止展示。", "danger");
     if (g.state === "paused" && g.active) add(box, "p", "暂停已受理，正在等待在途操作结束。");

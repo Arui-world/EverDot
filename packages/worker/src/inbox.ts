@@ -3,12 +3,13 @@ import { isolatedCheck } from "./writer.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { claimGoal, type Work } from "./goals.js";
+import { claimGoal, GoalEvidenceConflict, GoalInactive, type Work } from "./goals.js";
 import type { Ledger } from "./ledger.js";
 export type Store = {
   approvals?: Ledger;
   db: DatabaseSync;
   session: string;
+  verifyOriginal(row: Record<string, unknown>): void;
   authorized(): boolean;
   write<T>(fn: () => T): T;
 };
@@ -22,6 +23,41 @@ export type Claim = Readonly<{
   created: number;
   goal?: Work;
 }>;
+
+export function queueBlocked(db: DatabaseSync) {
+  return !!db
+    .prepare(`SELECT 1 FROM event WHERE state='review'
+    UNION ALL SELECT 1 FROM effect WHERE status IN ('unknown','inflight')
+    UNION ALL SELECT 1 FROM goal_request WHERE state IN ('unknown','unpriced') LIMIT 1`)
+    .get();
+}
+
+// Preserve ordinary FIFO even when its head is awaiting a decision. Only
+// safely parked Goals may be skipped. Presence uses the same selection rule.
+export function nextCandidate(store: Store, clock = Date.now) {
+  const { db } = store;
+  const row = db
+    .prepare(`SELECT e.id,e.input,e.state,e.submission,e.created,s.deadline,g.state AS goalState
+      FROM event e LEFT JOIN goal_step s ON s.event=e.id LEFT JOIN goal g ON g.id=s.goal
+      LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
+      WHERE e.box=1 AND e.state NOT IN ('done','failed') AND
+      (s.event IS NULL OR (g.state IN ('ready','running','waiting_approval') AND
+       NOT (coalesce(a.parked,0)=1 AND a.state='pending')))
+      ORDER BY (e.state='claimed') DESC,e.seq LIMIT 1`)
+    .get();
+  if (!row || row.state === "review") return null;
+  if (store.approvals) {
+    const card = store.approvals.byEvent(row.id as string);
+    if (
+      card &&
+      (card.status === "inflight" ||
+        card.status === "unknown" ||
+        (card.parked && card.state === "pending" && clock() < card.expires))
+    )
+      return null;
+  }
+  return row;
+}
 
 const owners = new WeakMap<object, Store>();
 export function belongsTo(worker: Consumer, store: Store) {
@@ -67,35 +103,9 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
         )
           return null;
       }
-      // A resumed earlier event cannot jump an unresolved effect in a later one.
-      if (
-        db
-          .prepare(`SELECT 1 FROM event WHERE state='review'
-        UNION ALL SELECT 1 FROM effect WHERE status IN ('unknown','inflight')
-        UNION ALL SELECT 1 FROM goal_request WHERE state IN ('unknown','unpriced') LIMIT 1`)
-          .get()
-      )
-        return null;
-      const row = db
-        .prepare(`SELECT e.id,e.input,e.state,e.submission,e.created,s.deadline,g.state AS goalState
-          FROM event e LEFT JOIN goal_step s ON s.event=e.id LEFT JOIN goal g ON g.id=s.goal
-          LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
-          WHERE e.box=1 AND e.state NOT IN ('done','failed') AND
-          (s.event IS NULL OR (g.state IN ('ready','running','waiting_approval') AND
-           NOT (coalesce(a.parked,0)=1 AND a.state='pending')))
-          ORDER BY (e.state='claimed') DESC,e.seq LIMIT 1`)
-        .get();
-      if (!row || row.state === "review") return null;
-      if (store.approvals) {
-        const card = store.approvals.byEvent(row.id as string);
-        if (
-          card &&
-          (card.status === "inflight" ||
-            card.status === "unknown" ||
-            (card.parked && card.state === "pending" && clock() < card.expires))
-        )
-          return null;
-      }
+      if (queueBlocked(db)) return null;
+      const row = nextCandidate(store, clock);
+      if (!row) return null;
       const until = elapsed() + ttl;
       const now = clock();
       const lease = db
@@ -177,7 +187,21 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
     try {
       return write(() => {
         if (!current(job)) return false;
-        save();
+        if (job.goal && state === "done") {
+          // Keep ownership until the disposition and release commit together.
+          // Roll back partial progress, without reusing a retired claim token.
+          db.exec("SAVEPOINT goal_completion");
+          try {
+            save();
+          } catch (cause) {
+            if (!(cause instanceof GoalInactive || cause instanceof GoalEvidenceConflict))
+              throw cause;
+            db.exec("ROLLBACK TO goal_completion");
+            state = cause instanceof GoalInactive ? "pending" : "review";
+            error = state === "review" ? "evidence_conflict" : null;
+          }
+          db.exec("RELEASE goal_completion");
+        } else save();
         if (!current(job)) throw Error("ownership lost");
         if (
           db

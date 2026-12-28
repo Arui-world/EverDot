@@ -48,6 +48,21 @@ async function cut(config, point) {
     assert.equal((await exited)[1], "SIGKILL");
   }
 }
+test("AC01.2 CR05 competing scans drain multiple batches without duplicates", async (t) => {
+  const { store, config } = setup(t);
+  for (let index = 1; index < 205; index++)
+    command(store, parseGoal(JSON.stringify({ ...base, key: `timer${index}` }), true));
+  const now = Date.now();
+  const counts = await Promise.all([compete(config, "tick", now), compete(config, "tick", now)]);
+  assert.equal(counts[0] + counts[1], 205);
+  assert.equal(
+    store.db
+      .prepare("SELECT count(distinct goal) n FROM goal_step WHERE deadline=?")
+      .get(now + 1800000).n,
+    205,
+  );
+  assert.equal(tick(store, now), 0);
+});
 test("AC01.2 independent timer writers, first claim expiry and clock rollback", async (t) => {
   const { config, store, state, id } = setup(t);
   const now = Date.now();
@@ -67,6 +82,7 @@ test("AC01.2 independent timer writers, first claim expiry and clock rollback", 
 for (const point of [
   "mapping",
   "empty",
+  "registered",
   "root",
   "submitted",
   "reserved",

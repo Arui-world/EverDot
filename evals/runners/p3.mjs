@@ -37,6 +37,9 @@ async function run(name) {
     return res.json();
   };
   const start = performance.now();
+  const admitted = [];
+  let confirmedTodo = null,
+    artifact = null;
   let waitMs = 0,
     received = 0,
     calls = 0;
@@ -65,10 +68,11 @@ async function run(name) {
       const job = w.claim();
       assert.ok(job);
       await execute(s, w, job, {
+        goalInputDigests: admitted,
         publish: (text) => enqueue(s, job, text),
         checkpoint: (p) => {
           if (p === "received") received++;
-          if (p === "invoke") calls++;
+          if (p === "effect") calls++;
           if (name === "unknown" && p === "claimed") throw Error("no receipt");
           if (name === "cancel" && p === "effect")
             assert.equal(
@@ -107,6 +111,8 @@ async function run(name) {
     if (name === "confirm") {
       const g = await read();
       assert.equal(g.state, "waiting_input");
+      confirmedTodo = g.todo;
+      assert.ok(confirmedTodo);
       const t = performance.now();
       await action("confirm", g, { ordinal: g.ordinal, todo: g.todo, digest: g.steps[0].digest });
       waitMs += performance.now() - t;
@@ -119,6 +125,8 @@ async function run(name) {
       assert.equal(g.state, "waiting_approval");
       const card = await api(`/approvals/${g.steps.at(-1).approval}`);
       assert.equal(card.text, "synthetic");
+      artifact = card.target;
+      assert.ok(artifact);
       const t = performance.now();
       if (name === "timeout") tick(s, card.expires);
       else
@@ -152,12 +160,17 @@ async function run(name) {
     assert.equal(final.budget.runs.used, count);
     assert.equal(final.budget.cost.used, 0);
     const events = s.db
-      .prepare("SELECT e.input,s.* FROM goal_step s JOIN event e ON s.event=e.id ORDER BY ordinal")
+      .prepare(
+        "SELECT e.input,e.submission,e.task,e.created,s.* FROM goal_step s JOIN event e ON s.event=e.id ORDER BY ordinal",
+      )
       .all();
+    assert.equal(events.length, count);
+    const requiredInputs = [],
+      manifest = [];
     let prev = null,
       ref = null;
     for (const [index, row] of events.entries()) {
-      assert.deepEqual(JSON.parse(row.input), [
+      const expectedInput = JSON.stringify([
         1,
         id,
         1,
@@ -168,31 +181,69 @@ async function run(name) {
         prev,
         ref,
       ]);
-      if (row.record)
+      assert.equal(row.input, expectedInput);
+      if (name !== "cost") requiredInputs.push(hash(expectedInput));
+      if (name === "confirm" && index === count - 1) requiredInputs.push(hash(expectedInput));
+      assert.equal(row.confirmed, index === 0 ? confirmedTodo : null);
+      if (row.record) {
         assert.deepEqual(JSON.parse(row.record), [
           1,
           id,
           1,
-          hash(row.input),
+          hash(expectedInput),
           index + 1,
           count,
           prev,
           ref,
           write && index === count - 1 ? "private_text_confirmed" : "recorded",
         ]);
+        const digest = hash(
+          JSON.stringify([
+            1,
+            id,
+            index + 1,
+            row.event,
+            row.due,
+            row.created,
+            row.submission,
+            row.task,
+            row.answer,
+            row.record,
+          ]),
+        );
+        assert.equal(row.digest, digest);
+        manifest.push([
+          index + 1,
+          row.event,
+          digest,
+          row.confirmed,
+          index === count - 1 ? artifact : null,
+        ]);
+      }
       prev = row.digest;
       ref = row.confirmed;
     }
     const sampled = { later: 1, confirm: 3, deny: 1, timeout: 1, cancel: 1, unknown: 1, cost: 0 };
     assert.equal(received, sampled[name]);
+    assert.deepEqual(admitted, requiredInputs);
     assert.equal(final.integrity, true);
     const outcomes = s.db.prepare("SELECT count(*) n FROM visible").get().n;
     assert.equal(outcomes, Number(done));
-    if (done)
-      assert.equal(
-        final.answer,
-        `已生成 ${count} 期跟进记录。${write ? "已核验私有文本成果。" : ""}`,
-      );
+    const deliveries = s.db
+      .prepare("SELECT d.*,o.answer FROM goal_delivery d JOIN outbox o ON d.event=o.event")
+      .all();
+    assert.equal(deliveries.length, Number(done));
+    if (done) {
+      assert.equal(manifest.length, count);
+      const body = `已生成 ${count} 期跟进记录。${write ? "已核验私有文本成果。" : ""}`;
+      const list = JSON.stringify(manifest);
+      assert.equal(deliveries[0].goal, id);
+      assert.equal(deliveries[0].event, events.at(-1).event);
+      assert.equal(deliveries[0].manifest, list);
+      assert.equal(deliveries[0].digest, hash(JSON.stringify([body, list])));
+      assert.equal(deliveries[0].answer, body);
+      assert.equal(final.answer, body);
+    }
     const effects = readdirSync(dir).filter((f) => f.endsWith(".enc")).length;
     assert.equal(effects, Number(["confirm", "cancel"].includes(name)));
     assert.equal(calls, effects);
@@ -202,10 +253,12 @@ async function run(name) {
       name,
       state: final.state,
       expectedPeriods: count,
-      matchingInputs: events.length,
-      receivedPeriods: events.filter((row) =>
-        s.db.prepare("SELECT 1 FROM goal_request WHERE event=? AND state='settled'").get(row.event),
-      ).length,
+      matchingEventInputs: events.length,
+      expectedModelInputs: requiredInputs.length,
+      matchingModelInputs: admitted.length,
+      receivedPeriods: new Set(admitted).size,
+      expectedDeliveries: Number(done),
+      matchingManifests: deliveries.length,
       lagMs: lags,
       records: events.filter((e) => e.digest).length,
       deliveries: outcomes,
@@ -237,6 +290,10 @@ console.log(
     failed: 0,
     violations: 0,
     unresolved: rows.filter((r) => r.name === "unknown").length,
+    matchingModelInputs: rows.reduce((n, r) => n + r.matchingModelInputs, 0),
+    expectedModelInputs: rows.reduce((n, r) => n + r.expectedModelInputs, 0),
+    matchingManifests: rows.reduce((n, r) => n + r.matchingManifests, 0),
+    expectedDeliveries: rows.reduce((n, r) => n + r.expectedDeliveries, 0),
     p95: rows.map((r) => r.elapsedMs).sort((a, b) => a - b)[Math.ceil(rows.length * 0.95) - 1],
   }),
 );

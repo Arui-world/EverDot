@@ -4,7 +4,11 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import {
+  applySqliteMigrations,
+  CURRENT_SQLITE_SCHEMA_VERSION,
+  SqliteStorage,
+} from "@earendil-works/pi-durable/storage/sqlite";
 
 export type Mapping = {
   phase: string;
@@ -17,6 +21,53 @@ function identity(path: string) {
   const stat = lstatSync(path, { bigint: true });
   if (!stat.isFile() || stat.nlink !== 1n || !stat.ino) throw Error("unsafe session");
   return [stat.dev, stat.ino, stat.birthtimeNs].join("/");
+}
+
+function schema(db: DatabaseSync) {
+  return JSON.stringify(
+    db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").all(),
+  );
+}
+
+// Compare against a pristine database from the installed SDK. Opening storage
+// on the candidate first would migrate it before we knew what it contained.
+async function pristineSchema() {
+  const db = new DatabaseSync(":memory:");
+  try {
+    await applySqliteMigrations(new NodeSqliteDatabase(db));
+    return schema(db);
+  } finally {
+    db.close();
+  }
+}
+let expectedSchema: Promise<string> | undefined;
+async function checkSchema(db: DatabaseSync, initial: boolean) {
+  const actual = schema(db);
+  if (initial && actual === "[]") return;
+  expectedSchema ??= pristineSchema();
+  if (
+    actual !== (await expectedSchema) ||
+    db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get()?.version !==
+      CURRENT_SQLITE_SCHEMA_VERSION
+  )
+    throw Error("incompatible session");
+  if (initial && !db.prepare("SELECT 1 FROM conversations LIMIT 1").get()) {
+    if (
+      !db
+        .prepare("SELECT 1 FROM durable_metadata WHERE singleton=1 AND next_id='2' AND next_seq=1")
+        .get()
+    )
+      throw Error("unexpected metadata");
+    for (const table of [
+      "record_ids",
+      "entries",
+      "tasks",
+      "submissions",
+      "documents",
+      "document_revisions",
+    ])
+      if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw Error("unexpected history");
+  }
 }
 
 // The caller holds the binding-wide host lock. Only allocation may create a file.
@@ -42,6 +93,7 @@ export async function openGoalStorage(
     if (lstatSync(path).size !== 0) throw Error("unexpected database");
     expected = identity(path);
     register(expected);
+    barrier?.("registered");
   }
   if (expected !== identity(path)) throw Error("replaced session");
   for (const suffix of ["-wal", "-shm", "-journal"])
@@ -52,6 +104,8 @@ export async function openGoalStorage(
   let storage: SqliteStorage | undefined;
   try {
     if (identity(path) !== expected || db.location() !== path) throw Error("wrong session");
+    await checkSchema(db, initial);
+    if (identity(path) !== expected) throw Error("replaced session");
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     storage = await SqliteStorage.open(new NodeSqliteDatabase(db));
     const roots = (await storage.scanConversations({}, 2, undefined, ctx)).items;
@@ -105,48 +159,106 @@ export function validateMarker(
   )
     throw Error("wrong root binding");
 }
-// Verify the last checkpoint before opening the next. At completion reopen
-// every original answer, one file at a time under the same host lock.
-export async function verifyHistory(store: Store, job: Claim, base: string, check: () => void) {
+// Synchronous, read-only projection of Pi Durable 1.11's SQLite records.
+// SqliteStorage.open always runs migrations, even on an existing session.
+// Never create a file or run a writable Harness to serve a read or delivery.
+export function verifyOriginal(base: string, session: string, row: Record<string, unknown>) {
+  const event = String(row.event),
+    path = stepPath(base, event);
+  const m = row as Mapping;
+  if (m.phase !== "mapped" || !m.root || !m.fileId || identity(path) !== m.fileId)
+    throw Error("lost session");
+  validateMarker(m, session, event, String(row.goal), Number(row.ordinal));
+  for (const suffix of ["-wal", "-shm", "-journal"])
+    if (existsSync(path + suffix)) identity(path + suffix);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (db.location() !== path || identity(path) !== m.fileId) throw Error("wrong session");
+    db.exec("BEGIN");
+    if (
+      db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get()?.version !==
+      CURRENT_SQLITE_SCHEMA_VERSION
+    )
+      throw Error("unknown session version");
+    const roots = db.prepare("SELECT id,record FROM conversations LIMIT 2").all();
+    if (
+      roots.length !== 1 ||
+      roots[0]?.id !== m.root ||
+      JSON.parse(String(roots[0].record)).id !== m.root
+    )
+      throw Error("wrong root");
+    const marks = db
+      .prepare(
+        "SELECT record FROM entries WHERE conversation_id=? AND json_extract(record,'$.kind')='everdot.binding' LIMIT 2",
+      )
+      .all(m.root);
+    if (marks.length !== 1 || JSON.parse(String(marks[0]?.record)).data !== m.marker)
+      throw Error("wrong binding");
+    const submissions = db
+      .prepare("SELECT id,conversation_id,request_id,status,record FROM submissions LIMIT 2")
+      .all();
+    const sub = submissions[0];
+    if (
+      submissions.length !== 1 ||
+      !sub ||
+      sub.id !== row.submission ||
+      sub.request_id !== event ||
+      sub.conversation_id !== m.root ||
+      sub.status !== "done"
+    )
+      throw Error("wrong submission");
+    const saved = JSON.parse(String(sub.record));
+    if (
+      saved.id !== row.submission ||
+      saved.conversationId !== m.root ||
+      saved.requestId !== event ||
+      saved.type !== "input" ||
+      saved.status !== "done" ||
+      saved.answer !== row.answer
+    )
+      throw Error("lost answer");
+    const root = m.root;
+    const lookup = db.prepare("SELECT record FROM entries WHERE conversation_id=? AND id=?");
+    function entry(id: number) {
+      const record = JSON.parse(String(lookup.get(root, id)?.record));
+      if (record.id !== id || record.conversationId !== root || record.model?.length !== 1)
+        throw Error("invalid entry");
+      return record;
+    }
+    const input = entry(saved.entry).model[0];
+    const answer = entry(saved.answer);
+    const message = answer.model[0];
+    const content = message.content;
+    if (
+      input.role !== "user" ||
+      input.content !== row.input ||
+      answer.byTaskId !== row.task ||
+      message.role !== "assistant" ||
+      content?.length !== 1 ||
+      content[0]?.type !== "text" ||
+      content[0].text !== row.record ||
+      !db
+        .prepare(
+          "SELECT 1 FROM tasks WHERE id=? AND conversation_id=? AND kind='pi.generation' AND status='terminal'",
+        )
+        .get(Number(row.task), m.root) ||
+      identity(path) !== m.fileId
+    )
+      throw Error("wrong answer");
+  } finally {
+    db.close();
+  }
+}
+
+export function verifyHistory(store: Store, job: Claim, check: () => void) {
   const p = job.goal;
   if (!p || p.ordinal === 1) return;
   const rows = store.db
-    .prepare(`SELECT s.*,e.submission,e.task FROM goal_step s JOIN event e ON s.event=e.id
+    .prepare(`SELECT s.*,e.input,e.submission,e.task FROM goal_step s JOIN event e ON s.event=e.id
  WHERE s.goal=? AND s.ordinal BETWEEN ? AND ? ORDER BY s.ordinal`)
     .all(p.id, p.ordinal === p.spec.count ? 1 : p.ordinal - 1, p.ordinal - 1);
   for (const row of rows) {
     check();
-    const event = String(row.event),
-      m = row as Mapping;
-    if (m.phase !== "mapped") throw Error("unsettled history");
-    validateMarker(m, store.session, event, p.id, Number(row.ordinal));
-    const storage = await openGoalStorage(stepPath(base, event), m, () => {
-      throw Error("not allocated");
-    });
-    try {
-      const root = (await storage.scanConversations({}, 1, undefined, ctx)).items[0];
-      if (!root) throw Error("missing root");
-      const saved = await storage.submissionByRequest(root.id, event, ctx);
-      if (
-        !saved ||
-        saved.status !== "done" ||
-        saved.type !== "input" ||
-        saved.id !== row.submission ||
-        saved.answer !== row.answer
-      )
-        throw Error("lost answer");
-      const entry = (await storage.entry(root.id, saved.answer, ctx))?.entry;
-      const content = entry?.model?.[0];
-      if (
-        entry?.byTaskId !== row.task ||
-        content?.role !== "assistant" ||
-        content.content.length !== 1 ||
-        content.content[0]?.type !== "text" ||
-        content.content[0].text !== row.record
-      )
-        throw Error("wrong answer");
-    } finally {
-      await storage.close(ctx);
-    }
+    store.verifyOriginal(row);
   }
 }

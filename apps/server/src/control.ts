@@ -1,4 +1,5 @@
-import { goalView } from "../../../packages/worker/src/goal-results.js";
+import { goalView, prepareViews } from "../../../packages/worker/src/goal-results.js";
+import { verifyOriginal } from "../../../packages/runtime/src/goal-store.js";
 import type { GoalRow } from "../../../packages/worker/src/goals.js";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -197,11 +198,14 @@ export function openControl(config: Config) {
     const store = {
       db,
       session,
+      verifyOriginal: (row: Record<string, unknown>) =>
+        verifyOriginal(join(dir, `${session}.sqlite`), session, row),
       approvals: objects ? ledger(db, (fn) => transaction(db, fn), session, objects) : undefined,
       authorized,
       write: <T>(fn: () => T) => transaction(db, fn),
     };
     function read(id?: string) {
+      const evidence = prepareViews(store, id ?? null, true);
       db.exec("BEGIN");
       try {
         if (!authorized()) return null;
@@ -218,7 +222,7 @@ export function openControl(config: Config) {
           )
           .all(id ?? null, id ?? null)
           .flatMap((row) => {
-            const view = goalView(store, row as GoalRow);
+            const view = goalView(store, row as GoalRow, evidence.get(String(row.id)));
             return "answer" in view && view.answer
               ? [
                   {
