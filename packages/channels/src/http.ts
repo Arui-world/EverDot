@@ -14,6 +14,7 @@ export function privateApi(
   token: string,
   wake: () => void,
   approvals?: (app: Hono) => void,
+  protectedRoutes?: (app: Hono) => void,
 ) {
   const expected = Buffer.from(`Bearer ${token}`);
   const app = new Hono();
@@ -26,6 +27,7 @@ export function privateApi(
       return c.json({ error: "denied" }, 401);
     await next();
   });
+  protectedRoutes?.(app);
   app.post(
     "/messages",
     bodyLimit({ maxSize: 128 * 1024, onError: (c) => c.json({ error: "too_large" }, 413) }),

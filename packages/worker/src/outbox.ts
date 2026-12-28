@@ -1,3 +1,4 @@
+import { deliveryAllowed, prepareDelivery } from "./goal-results.js";
 import type { Claim, Store } from "./inbox.js";
 
 // The caller holds both leases and has started the control-plane settlement transaction.
@@ -10,16 +11,23 @@ export function enqueue(store: Store, job: Claim, answer: string): undefined {
 
 // There is no network delivery. Visibility and acknowledgement share one commit.
 // Interrupted attempts can be superseded atomically. A stale attempt cannot publish.
-export function dispatch(store: Store, beforeVisible?: () => void) {
+export function dispatch(store: Store, beforeVisible?: () => void, afterClaim?: () => void) {
   const { db, write, session, authorized } = store;
-  const next = write(() => {
-    if (!authorized()) return null;
-    const row = db
+  if (!authorized()) return false;
+  const head = () =>
+    db
       .prepare(`SELECT o.event,o.attempts FROM outbox o JOIN event e ON e.id=o.event
      WHERE o.state='awaiting' AND o.session=? AND e.box=1 AND e.state='done' ORDER BY e.seq LIMIT 1`)
       .get(session);
-    if (!row) return null;
+  const candidate = head();
+  if (!candidate) return false;
+  const proof = prepareDelivery(store, String(candidate.event));
+  const next = write(() => {
+    if (!authorized()) return null;
+    const row = head();
+    if (!row || row.event !== candidate.event || row.attempts !== candidate.attempts) return null;
     const event = row.event as string;
+    if (!deliveryAllowed(store, event, proof)) return null;
     const attempt = (row.attempts as number) + 1;
     db.prepare("UPDATE delivery SET state='interrupted' WHERE event=? AND state='started'").run(
       event,
@@ -34,6 +42,7 @@ export function dispatch(store: Store, beforeVisible?: () => void) {
   });
   if (!next) return false;
   const { event, attempt } = next;
+  afterClaim?.();
   function eligible() {
     return (
       authorized() &&
@@ -45,11 +54,12 @@ export function dispatch(store: Store, beforeVisible?: () => void) {
     );
   }
   try {
+    const current = prepareDelivery(store, event);
     return write(() => {
-      if (!eligible()) return false;
+      if (!eligible() || !deliveryAllowed(store, event, current)) return false;
       db.prepare("INSERT INTO visible(event,delivered) VALUES(?,?)").run(event, Date.now());
       beforeVisible?.();
-      if (!eligible()) throw Error("delivery lost");
+      if (!eligible() || !deliveryAllowed(store, event, current)) throw Error("delivery lost");
       db.prepare("UPDATE outbox SET state='delivered' WHERE event=?").run(event);
       db.prepare(
         "UPDATE delivery SET state='delivered',finished=? WHERE event=? AND attempt=?",

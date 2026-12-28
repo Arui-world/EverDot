@@ -13,6 +13,8 @@ export type Execution = {
   barrier?: (point: string) => Promise<void>;
   publish: (result: string) => undefined;
   checkpoint?: (point: string) => void;
+  // Offline evaluation only. Capture admitted inputs without persisting content.
+  goalInputDigests?: string[];
 };
 
 // Keep storage/ownership failures outside the provider's model-error path.

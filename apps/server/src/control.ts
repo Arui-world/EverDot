@@ -1,7 +1,11 @@
+import { goalView, prepareViews } from "../../../packages/worker/src/goal-results.js";
+import { verifyOriginal } from "../../../packages/runtime/src/goal-store.js";
+import type { GoalRow } from "../../../packages/worker/src/goals.js";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { readdirSync, lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { migrateGoals } from "./schema7.js";
 import { migrate } from "./schema6.js";
 import { ledger } from "../../../packages/worker/src/ledger.js";
 import { vault, type Keys } from "../../../packages/evidence/src/vault.js";
@@ -91,7 +95,7 @@ export function openControl(config: Config) {
         db.prepare(
           "INSERT INTO binding(id,principal,dot,chat,session,verifier) VALUES(1,?,?,?,?,?)",
         ).run(principal, dot, chat, randomUUID(), verifier);
-      } else if (typeof version !== "number" || version < 1 || version > 6)
+      } else if (typeof version !== "number" || version < 1 || version > 7)
         throw Error("Incompatible control database");
       if (version === 0 || version === 1)
         db.exec(`
@@ -142,6 +146,7 @@ export function openControl(config: Config) {
           LEFT JOIN visible v ON o.event=v.event;
         PRAGMA user_version=5;`);
       if (version < 6) migrate(db, version === 0, !!objects);
+      if (version < 7) migrateGoals(db);
       if (
         db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode !==
         (objects ? policy : "readonly")
@@ -190,33 +195,58 @@ export function openControl(config: Config) {
         return { kind: "new", id, state: "pending" } as const;
       });
     }
+    const store = {
+      db,
+      session,
+      verifyOriginal: (row: Record<string, unknown>) =>
+        verifyOriginal(join(dir, `${session}.sqlite`), session, row),
+      approvals: objects ? ledger(db, (fn) => transaction(db, fn), session, objects) : undefined,
+      authorized,
+      write: <T>(fn: () => T) => transaction(db, fn),
+    };
     function read(id?: string) {
+      const evidence = prepareViews(store, id ?? null, true);
       db.exec("BEGIN");
       try {
         if (!authorized()) return null;
         const select = objects
-          ? `SELECT m.id,m.input,CASE WHEN x.status IN ('unknown','inflight') THEN x.status
+          ? `SELECT m.seq,m.id,m.input,CASE WHEN x.status IN ('unknown','inflight') THEN x.status
           WHEN a.state='pending' THEN 'waiting_approval' ELSE m.state END state,m.error,m.answer,
           i.id approval,x.status effect,coalesce(o.state,'not_delivered') delivery
           FROM messages m LEFT JOIN intent i ON i.event=m.id LEFT JOIN approval a ON a.id=i.id
-          LEFT JOIN effect x ON x.id=i.id LEFT JOIN outbox o ON o.event=m.id WHERE m.box=1`
-          : "SELECT id,input,state,error,answer FROM messages WHERE box=1";
-        return id === undefined
-          ? db.prepare(`${select} ORDER BY ${objects ? "m.seq" : "seq"}`).all()
-          : db.prepare(`${select} AND ${objects ? "m.id" : "id"}=?`).all(id);
+          LEFT JOIN effect x ON x.id=i.id LEFT JOIN outbox o ON o.event=m.id WHERE m.box=1 AND NOT EXISTS (SELECT 1 FROM goal_step s WHERE s.event=m.id)`
+          : "SELECT seq,id,input,state,error,answer FROM messages WHERE box=1 AND NOT EXISTS (SELECT 1 FROM goal_step s WHERE s.event=messages.id)";
+        const finals = db
+          .prepare(
+            `SELECT e.id AS event,e.seq,g.* FROM visible v JOIN outbox o ON o.event=v.event JOIN goal_delivery d ON d.event=o.event JOIN goal g ON g.id=d.goal JOIN event e ON e.id=v.event,installation i,binding b WHERE g.authority=i.authority AND d.authority=i.authority AND g.principal=b.principal AND g.session=b.session AND g.dot=b.dot AND g.chat=b.chat AND o.state='delivered' AND (? IS NULL OR e.id=?) ORDER BY e.seq`,
+          )
+          .all(id ?? null, id ?? null)
+          .flatMap((row) => {
+            const view = goalView(store, row as GoalRow, evidence.get(String(row.id)));
+            return "answer" in view && view.answer
+              ? [
+                  {
+                    seq: row.seq,
+                    id: row.event,
+                    input: view.objective,
+                    state: "delivered",
+                    answer: view.answer,
+                  },
+                ]
+              : [];
+          });
+        const ordinary =
+          id === undefined
+            ? db.prepare(`${select} ORDER BY ${objects ? "m.seq" : "seq"}`).all()
+            : db.prepare(`${select} AND ${objects ? "m.id" : "id"}=?`).all(id);
+        return [...ordinary, ...finals]
+          .sort((a, b) => Number(a.seq) - Number(b.seq))
+          .map(({ seq: _seq, ...message }) => message);
       } finally {
         db.exec("COMMIT");
       }
     }
-    return {
-      db,
-      session,
-      approvals: objects ? ledger(db, (fn) => transaction(db, fn), session, objects) : undefined,
-      authorized,
-      accept,
-      read,
-      write: <T>(fn: () => T) => transaction(db, fn),
-    };
+    return { ...store, accept, read };
   } catch (err) {
     db.close();
     throw err;

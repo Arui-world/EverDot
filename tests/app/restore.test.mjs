@@ -1,3 +1,4 @@
+import { restoreSchema6 } from "./fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ test("AC01.1 migrate v1 pending event and restore a stopped full-directory backu
   connections.add(s.db);
   const input = { key: "hello", text: "hello" };
   const first = s.accept(input);
+  restoreSchema6(s.db);
   // Recreate the first control schema before worker state, preserving the original binding.
   s.db.exec(`DROP TRIGGER authority_change; DROP TABLE diagnostic; DROP TABLE audit;
  DROP TABLE decision; DROP TABLE effect; DROP TABLE approval; DROP TABLE intent; DROP TABLE installation;
@@ -24,7 +26,7 @@ test("AC01.1 migrate v1 pending event and restore a stopped full-directory backu
   connections.add(migrated.db);
   assert.equal(migrated.session, s.session);
   assert.equal(migrated.read()[0].id, first.id);
-  assert.equal(migrated.db.prepare("PRAGMA user_version").get().user_version, 6);
+  assert.equal(migrated.db.prepare("PRAGMA user_version").get().user_version, 7);
   const w = consumer(migrated);
   const job = w.claim();
   await execute(migrated, w, job, { publish: (text) => enqueue(migrated, job, text) });

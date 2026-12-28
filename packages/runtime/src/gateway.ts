@@ -25,6 +25,11 @@ import type { Ledger } from "../../worker/src/ledger.js";
 import type { Attempts, Execution } from "./model.js";
 import { setTimeout as delay } from "node:timers/promises";
 
+const resumeGoal = defineSignal({
+  name: "everdot.resume",
+  version: 1,
+  schema: obj({ ref: str() }),
+});
 const vote = defineSignal({ name: "everdot.decision", version: 1, schema: obj({ ref: str() }) });
 export function privateModel(
   book: Ledger,
@@ -109,6 +114,14 @@ export function gateway(
     );
     return { event: job.id, task, submission: bound, assistant, call, text };
   }
+  const parkKey = () => `${job.id}:${job.goal?.generation}`;
+  const hold = () => job.goal && book.isPaused(job);
+  const park = () => ({
+    kind: "sleep" as const,
+    signals: [resumeGoal.key(parkKey())],
+    checkpoint: parkKey(),
+  });
+  const sleep = () => ({ sleep: { signals: [resumeGoal.key(parkKey())] } });
   const tool = defineTool({
     name: toolName,
     description: "Create one private text artifact",
@@ -127,6 +140,7 @@ export function gateway(
       } catch {
         status = "blocked";
       }
+      if (status === "blocked" && hold() && !book.byEvent(job.id)?.claimed) return park();
       return { isError: status !== "confirmed", output: [{ type: "text" as const, text: status }] };
     },
   });
@@ -145,7 +159,10 @@ export function gateway(
           ) !== c.text
         )
           return { block: "invalid" };
+        if (job.goal) options.checkpoint?.("before_proposal");
+        if (hold()) return sleep();
         const i = book.propose(job, c, check);
+        if (!i && hold()) return sleep();
         if (!i) return { block: "conflict" };
         // A signal only wakes the task. Pi forbids sleeping twice on a spent
         // key, including a premature wake with no decision in the ledger.
@@ -156,6 +173,8 @@ export function gateway(
           if (i.state === "pending" || result.kind !== "value" || result.value.ref !== i.id)
             continue;
           if (i.state !== "approved") return { block: "denied" };
+          if (job.goal) options.checkpoint?.("awake");
+          if (hold()) return sleep();
           return { arguments: { text: c.text } };
         }
       } catch {
@@ -188,13 +207,36 @@ export function gateway(
       if (completed) return completed;
       check();
       const i = book.byEvent(job.id);
-      if (!i) continue;
-      const task = await h.getTask(i.task as TaskId, ctx);
+      if (hold() && !i) return null;
+      // A pause before C1 has no approval row yet. Locate only a sleeping
+      // tool of this single-event session, then re-enter the full gate.
+      if (!i && !job.goal) continue;
+      const task = i
+        ? await h.getTask(i.task as TaskId, ctx)
+        : (await h.inspect(ctx)).tasks.find(
+            (t) => t.record.kind === "pi.tool" && t.state.kind === "sleeping",
+          )?.record;
       if (task?.state.status !== "sleeping") continue;
-      if (i.state === "pending" && Date.now() < i.expires) return null;
+      if (hold() || (i?.state === "pending" && Date.now() < i.expires)) return null;
+      const resume = task.state.signals?.find((s) => s.signal === resumeGoal.name)?.key;
+      if (resume && job.goal) {
+        if (
+          !resume.startsWith(`${job.id}:`) ||
+          Number(resume.slice(job.id.length + 1)) >= job.goal.generation
+        )
+          throw Error("wrong resume");
+        if (sent !== resume) {
+          await h.signal(task.id, resumeGoal, resume, { ref: job.id }, ctx);
+          sent = resume;
+        }
+        continue;
+      }
+      if (!i) continue;
       const key = task.state.signals?.find((s) => s.signal === vote.name)?.key;
       if (!key || (key !== i.id && !key.startsWith(`${i.id}:`))) throw Error("wrong wait");
       if (sent !== key) {
+        if (job.goal) options.checkpoint?.("before_vote");
+        if (hold()) return null;
         await h.signal(i.task as TaskId, vote, key, { ref: i.id }, ctx);
         sent = key;
       }
