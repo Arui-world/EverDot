@@ -1,3 +1,5 @@
+import { web } from "./web.js";
+import { goalRoutes } from "./goals.js";
 import { privateApi } from "../../../packages/channels/src/http.js";
 import { routes } from "./approvals.js";
 import { type Config, openControl } from "./control.js";
@@ -11,7 +13,11 @@ export function createApi(config: Config, wake: () => void) {
         control,
         config.token,
         wake,
-        control.approvals ? (app) => routes(app, control, config, wake) : undefined,
+        (app) => {
+          web(app);
+          if (control.approvals) routes(app, control, config, wake);
+        },
+        (app) => goalRoutes(app, control, wake),
       ),
     };
   } catch (error) {

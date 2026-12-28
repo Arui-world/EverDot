@@ -1,0 +1,188 @@
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  type FauxResponseFactory,
+} from "@earendil-works/pi-ai/providers/faux";
+import { contextFor, answerFor, costCeiling, fits, privateStep } from "../../core/src/goal.js";
+import { toolName } from "../../core/src/approval.js";
+import { hash } from "../../evidence/src/vault.js";
+import type { Claim, Store } from "../../worker/src/inbox.js";
+import { live, observe, stopGoal } from "../../worker/src/goals.js";
+import type { Execution } from "./model.js";
+
+import { settle, type Charge } from "../../worker/src/goal-billing.js";
+type LocalResult = { receipt: string; cost: number | null };
+// Synchronous local adapter only. No async transport or retry between the
+// authorization check and admission. The price argument is for metered fixtures.
+export function localRequest(
+  store: Store,
+  job: Claim,
+  writer: { check(): void; generation: number },
+  digest: string,
+  maximum: number,
+  receive: () => LocalResult,
+  checkpoint?: Execution["checkpoint"],
+) {
+  const { db, write } = store,
+    p = job.goal;
+  if (!p || contextFor(p) !== job.input) throw Error("wrong input");
+  function eligible() {
+    writer.check();
+    const now = Date.now();
+    if (!live(db, job, now)) return false;
+    observe(db, now);
+    return true;
+  }
+  const generation = p.generation;
+  const prior = db
+    .prepare("SELECT receipt FROM goal_request WHERE event=? AND digest=? AND state='settled'")
+    .get(job.id, digest);
+  if (prior) {
+    if (!write(eligible)) throw Error("stopped");
+    return String(prior.receipt);
+  }
+  const id = write(() => {
+    if (!eligible()) return null;
+    if (
+      db.prepare("SELECT 1 FROM goal_request WHERE state NOT IN ('settled','void') LIMIT 1").get()
+    )
+      throw Error("unresolved model request");
+    const used = Number(
+      db.prepare("SELECT count(*) n FROM goal_request WHERE event=? AND state<>'void'").get(job.id)
+        ?.n,
+    );
+    if (!fits(12, used, 1) || used >= 2) {
+      stopGoal(db, p.id, "steps", Date.now());
+      return null;
+    }
+    if (
+      !fits(p.spec.maxCostMicroCny, 0, maximum) ||
+      db
+        .prepare("UPDATE goal SET reserved=reserved+? WHERE id=? AND used+reserved<=?")
+        .run(maximum, p.id, p.spec.maxCostMicroCny - maximum).changes !== 1
+    ) {
+      stopGoal(db, p.id, "cost", Date.now());
+      return null;
+    }
+    const request = Number(
+      db
+        .prepare(
+          "INSERT INTO attempt(event,run,started,state,reason) VALUES(?,?,?,'started','goal')",
+        )
+        .run(job.id, job.run, Date.now()).lastInsertRowid,
+    );
+    db.prepare(
+      "INSERT INTO goal_request(id,event,generation,writer,digest,state,maximum) VALUES(?,?,?,?,?,'reserved',?)",
+    ).run(request, job.id, p.generation, writer.generation, digest, maximum);
+    return request;
+  });
+  if (id === null) throw Error("stopped");
+  const read = () => db.prepare("SELECT * FROM goal_request WHERE id=?").get(id) as Charge;
+  function transition(from: string, to: string) {
+    if (
+      db
+        .prepare(
+          "UPDATE goal_request SET state=? WHERE id=? AND event=? AND state=? AND generation=? AND writer=? AND digest=? AND maximum=?",
+        )
+        .run(to, id, job.id, from, generation, writer.generation, digest, maximum).changes !== 1
+    )
+      throw Error("lost attempt");
+    if (
+      !db
+        .prepare(`SELECT 1 FROM goal g JOIN goal_step s ON s.goal=g.id JOIN goal_request r ON r.event=s.event
+      JOIN attempt a ON r.id=a.id WHERE r.id=? AND a.run=? AND a.event=? AND a.state='started'
+      AND g.reserved=r.maximum AND g.used+g.reserved<=json_extract(g.spec,'$.maxCostMicroCny')`)
+        .get(id, job.run, job.id)
+    )
+      throw Error("reservation mismatch");
+    if (eligible()) return true;
+    settle(store, read(), "void");
+    return false;
+  }
+  checkpoint?.("reserved");
+  if (!write(() => transition("reserved", "armed"))) throw Error("stopped");
+  checkpoint?.("armed");
+  const response = write(() => {
+    if (!transition("armed", "admitted")) return null;
+    return receive();
+  });
+  if (!response) throw Error("stopped");
+  checkpoint?.("received");
+  const cost = response.cost;
+  const trusted = cost !== null && fits(maximum, 0, cost);
+  write(() => {
+    writer.check();
+    if (
+      db
+        .prepare("UPDATE goal_request SET state=?,receipt=?,cost=? WHERE id=? AND state='admitted'")
+        .run(trusted ? "returned" : "unpriced", response.receipt, trusted ? cost : null, id)
+        .changes !== 1
+    )
+      throw Error("invalid charge");
+  });
+  checkpoint?.("priced");
+  if (!trusted) throw Error("unknown cost");
+  write(() => {
+    writer.check();
+    settle(store, read(), "settled");
+  });
+  return response.receipt;
+}
+
+export function goalModel(
+  store: Store,
+  job: Claim,
+  writer: { check(): void; generation: number },
+  options: Execution,
+  seal: () => void,
+): FauxResponseFactory {
+  return ({ messages }) => {
+    try {
+      const p = job.goal;
+      const users = messages.filter((m) => m.role === "user");
+      const value = users[0]?.content;
+      const input =
+        typeof value === "string"
+          ? value
+          : value?.length === 1 && value[0]?.type === "text"
+            ? value[0].text
+            : null;
+      if (!p || users.length !== 1 || input !== job.input || input !== contextFor(p))
+        throw Error("wrong goal");
+      const card = store.approvals?.byEvent(job.id);
+      const proposing = privateStep(p) && !card;
+      if (card) {
+        if (
+          card.status !== "confirmed" ||
+          !privateStep(p) ||
+          store.approvals?.verify(card).text !== p.spec.text
+        )
+          throw Error("unconfirmed");
+      }
+      if (proposing && messages.at(-1)?.role !== "user") throw Error("wrong proposal");
+      const expected = proposing ? "proposal" : answerFor(p, hash(input));
+      // Local is a fixed price per request, independent of content length.
+      const ceiling = costCeiling(1, 0, 1);
+      if (ceiling === null) throw Error("missing price");
+      const receipt = localRequest(
+        store,
+        job,
+        writer,
+        hash(JSON.stringify([input, expected])),
+        ceiling,
+        () => ({ receipt: expected, cost: 0 }),
+        options.checkpoint,
+      );
+      if (receipt !== expected) throw Error("answer mismatch");
+      return proposing
+        ? fauxAssistantMessage(
+            fauxToolCall(toolName, { text: p.spec.text }, { id: `save-${job.id}` }),
+            { stopReason: "toolUse" },
+          )
+        : fauxAssistantMessage(receipt);
+    } catch {
+      seal();
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "blocked" });
+    }
+  };
+}

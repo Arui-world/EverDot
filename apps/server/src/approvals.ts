@@ -1,3 +1,4 @@
+import { sameGrant } from "../../../packages/worker/src/goals.js";
 import { timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -74,6 +75,7 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       if (!access) return denied(c);
       const event = c.req.param("id");
       if (!db.prepare("SELECT 1 FROM event WHERE id=? AND box=1").get(event)) return missing(c);
+      if (!sameGrant(db, event)) return missing(c);
       const card = book.byEvent(event);
       if (card) book.audit(event, null, access.actor, "view");
       return c.json(card ? [book.readCard(card, access.actor).detail] : []);
@@ -84,9 +86,10 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       const access = auth(c);
       if (!access) return denied(c);
       const card = book.byId(c.req.param("id"));
-      if (!card) return missing(c);
+      if (!card || !sameGrant(db, card.event)) return missing(c);
       book.audit(card.event, null, access.actor, "view");
-      return c.json(book.readCard(card, access.actor).detail);
+      const link = db.prepare("SELECT goal,ordinal FROM goal_step WHERE event=?").get(card.event);
+      return c.json({ ...book.readCard(card, access.actor).detail, ...link });
     }),
   );
   for (const operation of ["decisions", "reconcile"]) {
@@ -131,7 +134,7 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       const event = db.prepare("SELECT event FROM run WHERE id=?").get(run)?.event as
         | string
         | undefined;
-      if (!event) return missing(c);
+      if (!event || !sameGrant(db, event)) return missing(c);
       const card = book.byEvent(event);
       book.audit(event, run, access.actor, "audit_read");
       const delivery = db.prepare("SELECT state,attempts FROM outbox WHERE event=?").get(event);
@@ -200,7 +203,8 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       if (!access) return denied(c);
       const id = db.prepare("SELECT id FROM intent WHERE target=?").get(c.req.param("id"))?.id;
       const card = typeof id === "string" ? book.byId(id) : null;
-      if (!card || card.status !== "confirmed" || !access.content) return missing(c);
+      if (!card || !sameGrant(db, card.event) || card.status !== "confirmed" || !access.content)
+        return missing(c);
       const { verified: obj } = book.readCard(card, access.actor, null, false);
       if (!obj) return c.json({ error: "integrity_error" }, 503);
       book.audit(card.event, null, access.actor, "evidence_read");

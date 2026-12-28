@@ -1,3 +1,4 @@
+import { deliveryAllowed } from "./goal-results.js";
 import type { Claim, Store } from "./inbox.js";
 
 // The caller holds both leases and has started the control-plane settlement transaction.
@@ -10,7 +11,7 @@ export function enqueue(store: Store, job: Claim, answer: string): undefined {
 
 // There is no network delivery. Visibility and acknowledgement share one commit.
 // Interrupted attempts can be superseded atomically. A stale attempt cannot publish.
-export function dispatch(store: Store, beforeVisible?: () => void) {
+export function dispatch(store: Store, beforeVisible?: () => void, afterClaim?: () => void) {
   const { db, write, session, authorized } = store;
   const next = write(() => {
     if (!authorized()) return null;
@@ -20,6 +21,7 @@ export function dispatch(store: Store, beforeVisible?: () => void) {
       .get(session);
     if (!row) return null;
     const event = row.event as string;
+    if (!deliveryAllowed(store, event)) return null;
     const attempt = (row.attempts as number) + 1;
     db.prepare("UPDATE delivery SET state='interrupted' WHERE event=? AND state='started'").run(
       event,
@@ -34,6 +36,7 @@ export function dispatch(store: Store, beforeVisible?: () => void) {
   });
   if (!next) return false;
   const { event, attempt } = next;
+  afterClaim?.();
   function eligible() {
     return (
       authorized() &&
@@ -46,10 +49,10 @@ export function dispatch(store: Store, beforeVisible?: () => void) {
   }
   try {
     return write(() => {
-      if (!eligible()) return false;
+      if (!eligible() || !deliveryAllowed(store, event)) return false;
       db.prepare("INSERT INTO visible(event,delivered) VALUES(?,?)").run(event, Date.now());
       beforeVisible?.();
-      if (!eligible()) throw Error("delivery lost");
+      if (!eligible() || !deliveryAllowed(store, event)) throw Error("delivery lost");
       db.prepare("UPDATE outbox SET state='delivered' WHERE event=?").run(event);
       db.prepare(
         "UPDATE delivery SET state='delivered',finished=? WHERE event=? AND attempt=?",

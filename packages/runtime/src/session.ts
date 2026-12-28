@@ -1,3 +1,15 @@
+import {
+  openGoalStorage,
+  stepPath,
+  verifyHistory,
+  validateMarker,
+  type Mapping,
+} from "./goal-store.js";
+import { recoverRequests } from "../../worker/src/goal-billing.js";
+import { goalModel } from "./goal-model.js";
+import { contextFor, privateStep } from "../../core/src/goal.js";
+import { live, paused, getGoal } from "../../worker/src/goals.js";
+import { manifest, finishGoal } from "../../worker/src/goal-results.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -56,22 +68,63 @@ async function access(
   let closing: Promise<void> | undefined;
   try {
     writer.check();
-    storage = await openNodeSqliteStorage(writer.path);
+    const p = job.goal;
+    const mapping = store.db
+      .prepare("SELECT phase,fileId,root,marker FROM goal_step WHERE event=?")
+      .get(job.id) as Mapping | undefined;
+    if (
+      !!p !== !!mapping ||
+      (p && (!options || options.qwen || !mapping?.marker || contextFor(p) !== job.input))
+    )
+      throw Error("invalid goal execution");
+    if (p && mapping) {
+      if (
+        !store.write(() => {
+          writer.check();
+          return recoverRequests(store, job.id);
+        })
+      )
+        throw Error("unconfirmed generation");
+      const goal = getGoal(store.db, p.id);
+      if (!goal || !live(store.db, job)) throw Error("inactive goal");
+      manifest(store, goal, p.ordinal - 1);
+      validateMarker(mapping, store.session, job.id, p.id, p.ordinal);
+      await verifyHistory(store, job, writer.path, writer.check);
+      writer.check();
+      options?.checkpoint?.("mapping");
+      storage = await openGoalStorage(
+        stepPath(writer.path, job.id),
+        mapping,
+        (id) =>
+          controlWrite(store, writer.check, () => {
+            if (
+              store.db
+                .prepare(
+                  "UPDATE goal_step SET phase='initializing',fileId=? WHERE event=? AND phase='allocated'",
+                )
+                .run(id, job.id).changes !== 1
+            )
+              throw Error("already initialized");
+          }),
+        options?.checkpoint,
+      );
+    } else storage = await openNodeSqliteStorage(writer.path);
     writer.check();
     if (store.approvals && options?.qwen) throw Error("private mode is local");
     const gate =
-      store.approvals && options
+      store.approvals && options && (!p || privateStep(p))
         ? gateway(store.approvals, job, writer.check, () => harness, storage, options)
         : undefined;
     const models = createModels();
-    const audit = attempts(store, job, writer.check, () => {
+    const seal = () => {
       // Seal Pi synchronously before it can commit an audit failure as unanswered.
       // Joining here would wait for this very provider. The finally block joins instead.
       if (harness && !closing) {
         closing = harness.close(ctx);
         void closing.catch(() => diagnostic(store, job.id, "session_close_failed"));
       }
-    });
+    };
+    const audit = attempts(store, job, writer.check, seal);
     const model = options?.qwen ? qwen : { provider: "faux", modelId: "faux-1" };
     if (options?.qwen) {
       models.setProvider(qwenProvider(audit, job, writer.check, options.qwen));
@@ -79,7 +132,8 @@ async function access(
       const faux = fauxProvider();
       models.setProvider(faux.provider);
       if (options) {
-        if (store.approvals)
+        if (p) faux.setResponses(Array(3).fill(goalModel(store, job, writer, options, seal)));
+        else if (store.approvals)
           faux.setResponses(Array(3).fill(privateModel(store.approvals, job, audit, options)));
         else {
           const respond = localModel(audit, job, options);
@@ -98,7 +152,11 @@ async function access(
       {
         models,
         registry: gate?.registry ?? createRegistry(),
-        settings: { retry: { enabled: !options?.qwen && !gate, maxRetries: 1, baseDelayMs: 10 } },
+        settings: {
+          // A sealed Goal is reopened only after recoverRequests has classified every
+          // request. The local provider replays settled receipts without a second call.
+          retry: { enabled: !!p || (!options?.qwen && !gate), maxRetries: 1, baseDelayMs: 10 },
+        },
         onReport: () => diagnostic(store, job.id, "session_report"),
       },
       ctx,
@@ -107,7 +165,10 @@ async function access(
     const root = await harness.root(ctx, {
       agent: { model },
       init: async (tx, id) => {
-        await tx.appendEntry(id, { kind: "everdot.binding", data: store.session });
+        await tx.appendEntry(id, {
+          kind: "everdot.binding",
+          data: mapping?.marker ?? store.session,
+        });
       },
     });
     writer.check();
@@ -132,12 +193,30 @@ async function access(
       )
         return review();
       const binding = first.items.find((e) => e.kind === "everdot.binding");
-      if (binding?.data !== store.session) return review();
-      const prior = db
-        .prepare(
-          "SELECT id,submission FROM event WHERE submission IS NOT NULL AND seq<(SELECT seq FROM event WHERE id=?) ORDER BY seq DESC LIMIT 1",
-        )
-        .get(job.id);
+      if (binding?.data !== (mapping?.marker ?? store.session)) return review();
+      if (mapping) {
+        options.checkpoint?.("root");
+        if (!mapping.root) {
+          controlWrite(store, writer.check, () => {
+            if (
+              db
+                .prepare(
+                  "UPDATE goal_step SET phase='ready',root=? WHERE event=? AND phase='initializing'",
+                )
+                .run(root.id, job.id).changes !== 1
+            )
+              throw Error("lost mapping");
+          });
+        } else if (mapping.root !== root.id) return review();
+        options.checkpoint?.("ready");
+      }
+      const prior = p
+        ? null
+        : db
+            .prepare(
+              "SELECT id,submission FROM event WHERE NOT EXISTS(SELECT 1 FROM goal_step s WHERE s.event=event.id) AND submission IS NOT NULL AND seq<(SELECT seq FROM event WHERE id=?) ORDER BY seq DESC LIMIT 1",
+            )
+            .get(job.id);
       if (
         prior &&
         (await storage.submissionByRequest(root.id, prior.id as string, ctx))?.id !==
@@ -157,6 +236,7 @@ async function access(
         writer.check();
         const saved = await storage.submissionByRequest(root.id, job.id, ctx);
         if (expected !== null && saved?.id !== expected) return review();
+        if (mapping?.phase === "mapped" && (!saved || expected === null)) return review();
         const mapped = db
           .prepare("SELECT submission FROM event WHERE id=?")
           .get(job.id)?.submission;
@@ -195,6 +275,19 @@ async function access(
         });
         writer.check();
         try {
+          if (p && !live(db, job)) throw Error("inactive goal");
+          if (p && !saved)
+            controlWrite(store, writer.check, () => {
+              if (
+                !live(db, job) ||
+                db
+                  .prepare(
+                    "UPDATE goal_step SET phase='submitting' WHERE event=? AND phase IN ('ready','submitting')",
+                  )
+                  .run(job.id).changes !== 1
+              )
+                throw Error("wrong phase");
+            });
           const submission = saved
             ? await harness.submission(saved.id, ctx)
             : await root.submit(
@@ -203,6 +296,7 @@ async function access(
               );
           if (!submission) return review();
           expected = submission.id;
+          if (p) options.checkpoint?.("submitted");
           await options.barrier?.("submitted");
           controlWrite(store, writer.check, () => {
             if (
@@ -213,6 +307,15 @@ async function access(
                 .run(submission.id, job.id, submission.id).changes !== 1
             )
               throw Error("mapping conflict");
+            if (
+              p &&
+              db
+                .prepare(
+                  "UPDATE goal_step SET phase='mapped' WHERE event=? AND phase IN ('submitting','mapped')",
+                )
+                .run(job.id).changes !== 1
+            )
+              throw Error("invalid phase");
           });
           writer.check();
           gate?.bind(submission.id);
@@ -223,10 +326,17 @@ async function access(
             await closing;
             return worker.settle(job, "pending", null, () => {
               writer.check();
+              if (p && store.approvals?.byEvent(job.id)?.state === "pending")
+                db.prepare(
+                  "UPDATE goal SET state='waiting_approval',revision=revision+1,changed=? WHERE id=? AND state='running'",
+                ).run(Date.now(), p.id);
               db.prepare(
                 "UPDATE approval SET parked=1 WHERE id=(SELECT id FROM intent WHERE event=?)",
               ).run(job.id);
-              db.prepare("UPDATE run SET phase='waiting_approval' WHERE id=?").run(job.run);
+              db.prepare("UPDATE run SET phase=? WHERE id=?").run(
+                paused(db, job) ? "paused" : "waiting_approval",
+                job.run,
+              );
             });
           }
           completed = result;
@@ -239,6 +349,7 @@ async function access(
         }
       }
       writer.check();
+      if (p && !live(db, job)) return worker.settle(job, "pending", null, writer.check);
       const card = store.approvals?.byEvent(job.id);
       if (card?.status === "unknown" || card?.status === "inflight")
         return worker.settle(job, "pending", "unknown", writer.check);
@@ -246,7 +357,7 @@ async function access(
       if (card && (card.state === "pending" || card.state === "approved")) return review();
       if (completed.type !== "input" || completed.requestId !== job.id) return review();
       if (completed.status !== "done") {
-        if (options.qwen) return review();
+        if (p || options.qwen) return review();
         const last = db
           .prepare("SELECT state FROM attempt WHERE event=? ORDER BY id DESC LIMIT 1")
           .get(job.id);
@@ -277,13 +388,31 @@ async function access(
       return worker.settle(job, "done", null, () => {
         writer.check();
         db.prepare("UPDATE event SET task=? WHERE id=?").run(task, job.id);
-        if (store.approvals) store.approvals.audit(job.id, job.run, "worker", "outbox");
-        options.publish(text);
+        if (p) finishGoal(store, job, Number(completed.answer), task, text, options.publish);
+        else {
+          if (store.approvals) store.approvals.audit(job.id, job.run, "worker", "outbox");
+          options.publish(text);
+        }
         writer.check();
       });
     }
     return { generation: writer.generation, conversation: root.id, active: view.tasks.length };
   } catch (error) {
+    if (job.goal && options && worker.current(job)) {
+      if (!closing && harness) closing = harness.close(ctx);
+      if (closing) await closing;
+      const clear = store.write(() => {
+        writer.check();
+        return recoverRequests(store, job.id);
+      });
+      const effect = store.approvals?.byEvent(job.id)?.status;
+      if (clear && (effect === "unknown" || effect === "inflight"))
+        return worker.settle(job, "pending", "unknown", writer.check);
+      const inactive = !live(store.db, job);
+      if (inactive && clear) return worker.settle(job, "pending", null, writer.check);
+      if (clear && error instanceof ControlWriteFailure) throw error.cause;
+      return worker.settle(job, "review", "reconcile", writer.check);
+    }
     if (error instanceof ControlWriteFailure) throw error.cause;
     // An unreadable Session cannot establish the outcome of an earlier submission.
     // Only the still-current owner may stop the queue for reconciliation.

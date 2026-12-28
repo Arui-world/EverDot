@@ -1,6 +1,9 @@
+import { recoverRequests } from "./goal-billing.js";
+import { isolatedCheck } from "./writer.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
+import { claimGoal, type Work } from "./goals.js";
 import type { Ledger } from "./ledger.js";
 export type Store = {
   approvals?: Ledger;
@@ -17,6 +20,7 @@ export type Claim = Readonly<{
   owner: string;
   submission: number | null;
   created: number;
+  goal?: Work;
 }>;
 
 const owners = new WeakMap<object, Store>();
@@ -31,10 +35,55 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
   function claim(): Claim | null {
     return write(() => {
       if (!store.authorized()) return null;
-      const row = db
+      // An interrupted model call may belong to a paused or already cancelled
+      // Goal. Classify it under host isolation before considering any other event.
+      const interrupted = db
         .prepare(
-          "SELECT id,input,state,submission,created FROM event WHERE box=1 AND state NOT IN ('done','failed') ORDER BY seq LIMIT 1",
+          "SELECT distinct event FROM goal_request WHERE state IN ('reserved','armed','admitted','returned')",
         )
+        .all();
+      const abandoned = db
+        .prepare(`SELECT 1 FROM event e JOIN goal_step s ON e.id=s.event JOIN goal g ON g.id=s.goal
+       WHERE e.state='claimed' OR (e.state='pending' AND g.state IN ('stopped','cancelled')) LIMIT 1`)
+        .get();
+      if (interrupted.length || abandoned) {
+        if (db.prepare("SELECT 1 FROM inbox WHERE owner IS NOT NULL AND expires>?").get(clock()))
+          return null;
+        if (
+          !isolatedCheck(db, store.session, () => {
+            for (const { event } of interrupted)
+              if (!recoverRequests(store, String(event)))
+                db.prepare("UPDATE event SET state='review',error='model_unknown' WHERE id=?").run(
+                  String(event),
+                );
+            // The old host has closed. Only retire work with no outstanding effect.
+            db.exec(`UPDATE event SET state='failed',error='goal_stopped'
+           WHERE state IN ('pending','claimed') AND id IN
+           (SELECT s.event FROM goal_step s JOIN goal g ON g.id=s.goal
+            LEFT JOIN intent i ON i.event=s.event LEFT JOIN effect x ON x.id=i.id
+            WHERE g.state IN ('stopped','cancelled') AND coalesce(x.status,'closed') NOT IN ('inflight','unknown')
+            AND NOT EXISTS (SELECT 1 FROM goal_request r WHERE r.event=s.event AND r.state NOT IN ('void','settled')))`);
+          })
+        )
+          return null;
+      }
+      // A resumed earlier event cannot jump an unresolved effect in a later one.
+      if (
+        db
+          .prepare(`SELECT 1 FROM event WHERE state='review'
+        UNION ALL SELECT 1 FROM effect WHERE status IN ('unknown','inflight')
+        UNION ALL SELECT 1 FROM goal_request WHERE state IN ('unknown','unpriced') LIMIT 1`)
+          .get()
+      )
+        return null;
+      const row = db
+        .prepare(`SELECT e.id,e.input,e.state,e.submission,e.created,s.deadline,g.state AS goalState
+          FROM event e LEFT JOIN goal_step s ON s.event=e.id LEFT JOIN goal g ON g.id=s.goal
+          LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
+          WHERE e.box=1 AND e.state NOT IN ('done','failed') AND
+          (s.event IS NULL OR (g.state IN ('ready','running','waiting_approval') AND
+           NOT (coalesce(a.parked,0)=1 AND a.state='pending')))
+          ORDER BY (e.state='claimed') DESC,e.seq LIMIT 1`)
         .get();
       if (!row || row.state === "review") return null;
       if (store.approvals) {
@@ -57,6 +106,7 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
       if (!lease) return null;
       const epoch = lease.epoch as number;
       const id = row.id as string;
+      const goal = claimGoal(db, store.session, id, now);
       const run = randomUUID();
       if (
         db
@@ -75,6 +125,7 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
       );
       const job = Object.freeze({
         id,
+        ...(goal ? { goal } : {}),
         input: row.input as string,
         run,
         owner,

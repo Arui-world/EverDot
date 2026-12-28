@@ -1,3 +1,4 @@
+import { tick } from "./goals.js";
 import { consumer, scanner, type Store, type Claim, type Consumer } from "./inbox.js";
 import { dispatch, enqueue } from "./outbox.js";
 import { diagnostic } from "./log.js";
@@ -16,6 +17,7 @@ export function startWorker(store: Store, execute: Execute) {
     const complete = store.approvals?.reconcile(startup);
     if (complete !== false) startup = false;
     // Finish older deliveries even if the next Session cannot be opened.
+    tick(store);
     dispatch(store);
     const job = w.claim();
     if (!job) return;

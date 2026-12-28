@@ -1,0 +1,480 @@
+// Served as one self-contained function. No server state is interpolated.
+type Step = {
+  ordinal: number;
+  approval?: string;
+  decision?: string;
+  expires: number;
+  digest?: string;
+  record?: string;
+  deadline: number;
+  created: number;
+  due: number;
+  effect?: string;
+  modelState?: string;
+  evidence?: string;
+  status: string;
+  claims: number;
+};
+type Goal = {
+  id: string;
+  objective: string;
+  label: string;
+  state: string;
+  ordinal: number;
+  count: number;
+  revision: number;
+  reason?: string;
+  todo?: string;
+  result: string;
+  due?: number;
+  steps: Step[];
+  budget: Record<string, { limit: number; used: number; reserved: number; remaining: number }>;
+  delivery?: string;
+  answer?: string;
+  restricted?: boolean;
+  blocked?: boolean;
+  active: boolean;
+  integrity: boolean;
+};
+export function client() {
+  const el = (id: string) => document.getElementById(id) as HTMLElement;
+  const input = (id: string) => el(id) as HTMLInputElement;
+  const modal = (id: string) => el(id) as HTMLDialogElement;
+  const when = (n: number) => new Date(n).toLocaleString("zh-CN", { hour12: false });
+  let token = "",
+    selected = "",
+    filter = "all",
+    epoch = 0,
+    busy = false,
+    last = "",
+    creationKey = crypto.randomUUID();
+  const pending = (g: Goal) =>
+    !g.restricted && (g.todo || g.steps.at(-1)?.decision === "pending" || g.blocked);
+  const closed = (g: Goal) => ["stopped", "completed", "cancelled"].includes(g.state);
+  const badge = (g: Goal) =>
+    g.restricted
+      ? "权限已变更"
+      : g.blocked
+        ? "等待核查"
+        : g.state === "waiting_approval"
+          ? "等待审批"
+          : g.state === "waiting_input"
+            ? "等待确认"
+            : g.due
+              ? "已安排"
+              : g.state === "cancelled"
+                ? "已取消"
+                : g.label;
+  const presence: Record<string, string> = {
+    active: "执行中",
+    blocked: "需核查",
+    waiting: "等待中",
+    queued: "已入队",
+    scheduled: "已安排",
+    idle: "空闲",
+  };
+  const reason: Record<string, string> = {
+    denied: "已拒绝",
+    revoked: "已撤回",
+    timeout: "运行超时",
+    expired: "审批过期",
+    cancelled: "用户取消",
+    cost: "预算已用尽",
+    steps: "步骤已用尽",
+    runs: "执行次数已用尽",
+    time_overflow: "时间超出范围",
+    authority: "授权失效",
+  };
+  function add(parent: HTMLElement, tag: string, text = "", cls = "") {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = cls;
+    parent.append(node);
+    return node;
+  }
+  function error(message = "") {
+    el("error").textContent = message;
+    el("error").hidden = !message;
+  }
+  function disconnect() {
+    epoch++;
+    token = "";
+    input("token").value = "";
+    selected = "";
+    last = "";
+    busy = false;
+    el("login").hidden = false;
+    el("logout").hidden = true;
+    el("board").hidden = true;
+    el("details").replaceChildren();
+    el("list").replaceChildren();
+    el("proofText").replaceChildren();
+    el("presence").textContent = "未连接";
+    el("mode").textContent = "本机工作台";
+    modal("editor").close();
+    modal("proof").close();
+    (el("create") as HTMLFormElement).reset();
+    error();
+  }
+  async function api(path: string, body?: unknown) {
+    const session = epoch;
+    const response = await fetch(path, {
+      method: body ? "POST" : "GET",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (session !== epoch) throw Error("已断开");
+    if (response.status === 401) {
+      disconnect();
+      throw Error("令牌无效或访问权限已撤销");
+    }
+    if (!response.ok)
+      throw Error(
+        response.status === 409
+          ? "状态已更新，请核对后再操作。"
+          : response.status === 400
+            ? "请检查内容、期数和额度。"
+            : "请求失败，请核对服务状态。",
+      );
+    const data = await response.json();
+    if (session !== epoch) throw Error("已断开");
+    return data;
+  }
+  function button(parent: HTMLElement, title: string, work: () => Promise<void>, cls = "") {
+    const b = add(parent, "button", title, cls) as HTMLButtonElement;
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await work();
+        await refresh(true);
+      } catch (e) {
+        error(e instanceof Error ? e.message : "操作失败");
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  }
+  async function detail(g: Goal, view: number) {
+    const box = document.createElement("div");
+    add(box, "em", badge(g), pending(g) ? "attention" : "");
+    if (g.restricted) {
+      add(
+        box,
+        "p",
+        g.label +
+          (g.delivery === "delivered"
+            ? " · 曾送达"
+            : g.delivery === "blocked_authority"
+              ? " · 交付已封存"
+              : ""),
+      );
+      add(box, "p", "原授权已失效，无法查看内容或重新投递。");
+      el("details").replaceChildren(box);
+      return;
+    }
+    add(box, "h2", g.objective);
+    add(
+      box,
+      "p",
+      "第 " +
+        g.ordinal +
+        " / " +
+        g.count +
+        " 期 · " +
+        (g.result === "record" ? "跟进记录" : "跟进记录与私有文本"),
+    );
+    if (g.due) add(box, "p", `下次跟进 ${when(g.due)}`);
+    if (g.reason) add(box, "p", reason[g.reason] ?? g.reason);
+    if (!g.integrity) add(box, "p", "记录或成果无法核验，已停止展示。", "danger");
+    if (g.state === "paused" && g.active) add(box, "p", "暂停已受理，正在等待在途操作结束。");
+    if (g.blocked) add(box, "p", "请先核对账本与回执，勿重复提交。", "danger");
+    const step = g.steps.at(-1);
+    const actions = add(box, "div", "", "actions");
+    function act(action: string, extra = {}) {
+      return api(`/goals/${g.id}/actions`, {
+        action,
+        key: crypto.randomUUID(),
+        revision: g.revision,
+        ...extra,
+      });
+    }
+    if (!closed(g)) {
+      if (g.state === "waiting_input" && step)
+        button(
+          actions,
+          "确认本期进度",
+          () => act("confirm", { ordinal: g.ordinal, todo: g.todo, digest: step.digest }),
+          "primary",
+        );
+      if (g.state === "paused") button(actions, "恢复", () => act("resume"), "primary");
+      else button(actions, "暂停", () => act("pause"));
+      button(
+        actions,
+        "取消委托",
+        async () => {
+          if (confirm("取消后不会继续执行。已经发出的操作仍需核对。")) await act("cancel");
+        },
+        "danger",
+      );
+    }
+    if (step?.approval && ["pending", "approved"].includes(step.decision ?? "")) {
+      const c = await api(`/approvals/${step.approval}`);
+      if (c.goal !== g.id || c.ordinal !== g.ordinal || c.id !== step.approval)
+        throw Error("审批关联不一致");
+      const section = add(box, "section");
+      add(section, "h3", "核对私有文本 · 仅创建一次");
+      add(section, "p", `${c.principal} · ${c.dot} · ${c.tool} v${c.version} · ${c.bytes} 字节`);
+      add(section, "small", `第 ${c.ordinal} 期 · ${c.scope} · 委托 ${c.goal}`);
+      add(section, "small", `目标 ${c.target} · ${when(c.expires)} 截止`);
+      add(section, "pre", c.text);
+      const more = add(section, "details");
+      add(more, "summary", "转义内容与审批摘要");
+      add(more, "pre", `${c.escaped}\n${c.digest}`);
+      const group = add(section, "div", "", "actions");
+      const decide = (action: string) =>
+        api(`/approvals/${c.id}/decisions`, {
+          action,
+          revision: c.revision,
+          digest: c.digest,
+          key: crypto.randomUUID(),
+        });
+      if (c.state === "pending") {
+        if (g.state !== "paused") button(group, "批准本次写入", () => decide("approve"), "primary");
+        button(group, "拒绝", () => decide("deny"), "danger");
+      } else if (c.state === "approved")
+        button(group, "撤回批准", () => decide("revoke"), "danger");
+    }
+    if (step?.modelState === "unknown")
+      add(box, "p", "模型请求是否送达尚未确定，保留额度。", "danger");
+    if (step?.modelState === "unpriced") add(box, "p", "模型用量未核实，保留费用预留。", "danger");
+    if (step?.effect)
+      add(
+        box,
+        "p",
+        "执行回执 · " +
+          (
+            {
+              inflight: "在途，可能已发生",
+              unknown: "未知，等待对账",
+              confirmed: "已核验",
+              closed: "已失效",
+              ready: "待执行",
+            } as Record<string, string>
+          )[step.effect],
+      );
+    if (step?.effect === "unknown")
+      button(box, "申请对账", () =>
+        api(`/approvals/${step.approval}/reconcile`, { key: crypto.randomUUID() }),
+      );
+    if (g.answer) add(box, "h3", g.answer);
+    if (g.delivery)
+      add(
+        box,
+        "p",
+        "交付 · " +
+          (
+            {
+              awaiting: "待投递",
+              delivered: "已送达",
+              failed: "失败",
+              blocked_integrity: "证据异常",
+              blocked_authority: "授权失效",
+            } as Record<string, string>
+          )[g.delivery],
+      );
+    if (step?.evidence)
+      button(box, "查看私有成果", async () => {
+        const e = await api(`/evidence/${step.evidence}`);
+        el("proofText").textContent = e.text;
+        modal("proof").showModal();
+      });
+    const progress = add(box, "section");
+    add(progress, "h3", "跟进进度");
+    if (!g.steps.length) add(progress, "p", "到期后将生成首期记录。");
+    for (const s of g.steps) {
+      const item = add(progress, "details");
+      add(
+        item,
+        "summary",
+        "第 " +
+          s.ordinal +
+          " 期 · " +
+          (s.digest ? "已记录" : s.status === "review" ? "待核查" : "已入箱") +
+          " · " +
+          when(s.created),
+      );
+      add(item, "p", `计划 ${when(s.due)} · 已领取 ${s.claims} 次`);
+      if (s.digest) {
+        add(item, "pre", s.record);
+        add(item, "small", `记录摘要 ${s.digest}`);
+      } else if (!closed(g)) add(item, "p", `本期截止 ${when(s.deadline)}`);
+    }
+    const budget = add(box, "section");
+    add(budget, "h3", "额度 · 已用 / 上限");
+    for (const name of Object.keys(g.budget))
+      add(budget, "p", balance(g, name)).dataset.balance = name;
+    if (view === epoch) el("details").replaceChildren(box);
+  }
+  function balance(g: Goal, name: string) {
+    const names: Record<string, string> = {
+      runs: "执行次数",
+      steps: "本期模型步骤",
+      timeMs: "本期时间（毫秒）",
+      cost: "模型费用（微元）",
+      proposals: "写入提议",
+    };
+    const b = g.budget[name];
+    return b
+      ? `${names[name]}　${b.used} / ${b.limit}　预留 ${b.reserved} · 剩余 ${b.remaining}`
+      : "";
+  }
+  async function refresh(force = false) {
+    if (!token || busy) return;
+    const view = epoch;
+    busy = true;
+    try {
+      const data = await api("/goals");
+      const goals: Goal[] = data.goals;
+      el("login").hidden = true;
+      el("logout").hidden = false;
+      el("board").hidden = false;
+      el("presence").textContent = presence[data.presence] ?? "";
+      el("mode").textContent = data.private ? "隔离实例" : "只读实例";
+      el("private").hidden = !data.private;
+      if (goals.some((g) => g.restricted && g.id === selected)) {
+        modal("proof").close();
+        el("proofText").replaceChildren();
+      }
+      const items = goals.filter((g) =>
+        filter === "pending"
+          ? pending(g)
+          : filter === "active"
+            ? !closed(g)
+            : filter === "closed"
+              ? closed(g)
+              : true,
+      );
+      const chosen = items.find((g) => g.id === selected) ?? items[0];
+      selected = chosen?.id ?? "";
+      const signature = JSON.stringify([
+        filter,
+        selected,
+        goals.map((g) => [
+          g.id,
+          g.revision,
+          g.delivery,
+          g.active,
+          g.integrity,
+          g.restricted,
+          g.steps,
+        ]),
+      ]);
+      if (force || last !== signature) {
+        const list = el("list");
+        list.replaceChildren();
+        el("details").hidden = !chosen;
+        if (!chosen) el("details").replaceChildren();
+        if (!chosen)
+          add(
+            list,
+            "div",
+            goals.length ? "此分类暂无委托" : "还没有委托。新建一项，设置首次跟进时间。",
+            "empty",
+          );
+        for (const g of items) {
+          const b = add(list, "button", "", g.id === selected ? "chosen" : "");
+          add(b, "em", badge(g), pending(g) ? "attention" : "");
+          add(b, "b", g.objective ?? "已限制访问");
+          add(
+            b,
+            "small",
+            g.due ? when(g.due) : g.restricted ? g.label : `第 ${g.ordinal} / ${g.count} 期`,
+          );
+          b.onclick = () => {
+            selected = g.id;
+            void refresh(true);
+          };
+        }
+        if (chosen) await detail(chosen, view);
+        last = signature;
+      } else if (chosen && !chosen.restricted) {
+        for (const line of document.querySelectorAll<HTMLElement>("[data-balance]"))
+          line.textContent = balance(chosen, line.dataset.balance ?? "");
+      }
+      error();
+    } catch (e) {
+      if (token) el("presence").textContent = "离线 · 数据可能过期";
+      error(e instanceof Error ? e.message : "连接失败");
+    } finally {
+      if (epoch === view) busy = false;
+    }
+  }
+  el("access").onsubmit = (e) => {
+    e.preventDefault();
+    token = input("token").value.trim();
+    input("token").value = "";
+    void refresh(true);
+  };
+  el("logout").onclick = disconnect;
+  for (const b of document.querySelectorAll<HTMLButtonElement>("[data-filter]")) {
+    b.classList.toggle("chosen", filter === b.dataset.filter);
+    b.onclick = () => {
+      filter = b.dataset.filter ?? "all";
+      for (const item of el("filters").children) item.classList.toggle("chosen", item === b);
+      void refresh(true);
+    };
+  }
+  el("new").onclick = () => {
+    el("validation").textContent = "";
+    modal("editor").showModal();
+  };
+  el("close").onclick = () => modal("editor").close();
+  el("dismiss").onclick = () => modal("proof").close();
+  modal("proof").onclose = () => el("proofText").replaceChildren();
+  el("count").oninput = () => {
+    el("multi").hidden = Number(input("count").value) <= 1;
+  };
+  el("save").onchange = () => {
+    el("textLabel").hidden = !input("save").checked;
+  };
+  el("create").oninput = () => {
+    creationKey = crypto.randomUUID();
+  };
+  el("create").onsubmit = async (e) => {
+    e.preventDefault();
+    const count = Number(input("count").value),
+      save = input("save").checked;
+    const body = {
+      key: creationKey,
+      objective: input("objective").value,
+      count,
+      maxRuns: Number(input("runs").value),
+      result: save ? "private_text" : "record",
+      ...(input("due").value ? { firstDueAt: new Date(input("due").value).getTime() } : {}),
+      ...(count > 1
+        ? {
+            intervalMs: Number(input("interval").value) * 1000,
+            confirmBetween: input("confirm").checked,
+          }
+        : {}),
+      ...(save ? { text: input("text").value } : {}),
+    };
+    try {
+      const result = await api("/goals", body);
+      selected = result.id;
+      creationKey = crypto.randomUUID();
+      modal("editor").close();
+      (el("create") as HTMLFormElement).reset();
+      el("multi").hidden = true;
+      el("textLabel").hidden = true;
+      (el("filters").firstElementChild as HTMLButtonElement).click();
+    } catch (err) {
+      el("validation").textContent = err instanceof Error ? err.message : "创建失败";
+    }
+  };
+  window.addEventListener("pagehide", disconnect);
+  setInterval(() => void refresh(), 1500);
+}

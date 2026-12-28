@@ -26,3 +26,8 @@ export function request(app, config, body, path = "/messages") {
     body: body ? JSON.stringify(body) : undefined,
   });
 }
+export function restoreSchema6(db) {
+  db.exec(`DROP TRIGGER goal_authority;DROP TRIGGER goal_decided;
+ DROP TABLE goal_delivery; DROP TABLE goal_request; DROP TABLE goal_step;
+ DROP TABLE goal_history; DROP TABLE goal_command; DROP TABLE goal; PRAGMA user_version=6;`);
+}

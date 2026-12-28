@@ -1,3 +1,5 @@
+import { live, paused, sameGrant } from "./goals.js";
+import { privateStep } from "../../core/src/goal.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -131,6 +133,18 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
         }
         return expire(existing, now);
       }
+      if (job.goal) {
+        if (!privateStep(job.goal) || c.text !== job.goal.spec.text || !live(db, job, now))
+          return null;
+        if (
+          db
+            .prepare(
+              "UPDATE goal SET proposals=1,state='waiting_approval',changed=?,revision=revision+1 WHERE id=? AND proposals=0 AND state='running'",
+            )
+            .run(now, job.goal.id).changes !== 1
+        )
+          return null;
+      }
       const expires = deadline(now, job.created);
       if (now >= expires) return null;
       const { text: value } = c;
@@ -182,7 +196,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
   // Called exclusively inside the authenticated request transaction.
   function decision(id: string, d: Decision) {
     const card = byId(id);
-    if (!card) return null;
+    if (!card || !sameGrant(db, card.event)) return null;
     const now = clock(),
       i = expire(card, now);
     const prior = db.prepare("SELECT * FROM decision WHERE key=?").get(d.key);
@@ -202,6 +216,15 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       if (i.status !== "unknown") return false;
       db.prepare("UPDATE effect SET checkRequested=1 WHERE id=?").run(id);
     } else {
+      if (
+        d.action === "approve" &&
+        db
+          .prepare(
+            `SELECT 1 FROM goal_step s JOIN goal g ON g.id=s.goal WHERE s.event=? AND (g.state NOT IN ('waiting_approval','running') OR s.deadline<=?)`,
+          )
+          .get(i.event, now)
+      )
+        return false;
       const next = decide(i.state, d.action);
       if (
         !next ||
@@ -256,6 +279,8 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
         return { card: i, reused: true as const };
       }
       if (
+        !live(db, job, now) ||
+        (job.goal && (!privateStep(job.goal) || job.goal.spec.text !== c.text)) ||
         rule !== "check" ||
         !db
           .prepare(`SELECT 1 FROM decision WHERE id=? AND principal=? AND authority=? AND
@@ -286,7 +311,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       audit(job.id, job.run, "runtime", "claimed");
       check();
       const observed = clock();
-      if (observed >= i.expires) throw Error("approval expired");
+      if (!live(db, job, observed) || observed >= i.expires) throw Error("approval expired");
       return { card: i, reused: false as const, observed };
     });
   }
@@ -345,6 +370,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       const now = Date.now();
       if (
         !row ||
+        !live(db, job, now) ||
         row.authority !== i.authority ||
         !Number.isSafeInteger(now) ||
         now < lowerBound ||
@@ -454,6 +480,17 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       evidence: i.status === "confirmed" ? i.target : null,
     };
   }
-  return { byId, byEvent, decision, propose, invoke, reconcile, readCard, verify, audit };
+  return {
+    isPaused: (job: Claim) => paused(db, job),
+    byId,
+    byEvent,
+    decision,
+    propose,
+    invoke,
+    reconcile,
+    readCard,
+    verify,
+    audit,
+  };
 }
 export type Ledger = ReturnType<typeof ledger>;

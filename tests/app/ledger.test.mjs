@@ -1,3 +1,4 @@
+import { restoreSchema6 } from "./fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync, readFileSync, writeFileSync, linkSync } from "node:fs";
@@ -143,6 +144,7 @@ test("AC04.1 P2 immutable modes and migration rollback", (t) => {
   const { config, connections } = fixture(t);
   const s = openControl(config);
   connections.add(s.db);
+  restoreSchema6(s.db);
   const id = s.accept({ key: "existing", text: "retained" }).id;
   s.db.exec(
     "DROP TRIGGER authority_change; DROP TABLE diagnostic; DROP TABLE audit; DROP TABLE decision; DROP TABLE effect; DROP TABLE approval; DROP TABLE intent; DROP TABLE installation; PRAGMA user_version=5; CREATE TABLE diagnostic(c);",
