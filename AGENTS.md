@@ -14,4 +14,4 @@
 - 按[风险分级](docs/development.md#分级开发流程)审查，不降级。新增或实质改变高风险业务或架构边界须独立规格审查。超范围先补规格，用户确认后实施。
 - 逐 T 自检，继续获批工作。按[验证流程](docs/development.md#增量验证与阶段出口)运行 `node scripts/check.cjs`、`node --test tests/engineering.test.cjs` 及适用的构建、测试和评测。
 - 开发者不得自行启动独立审查 Agent。整项交接后由用户在独立新会话启动 `$code-review` 及必要复审。阶段交付须独立 AICR，自检和 CI 均不能替代。
-- [交付](docs/development.md#从需求到合并)默认 Draft PR。未经明确授权不得建分支、提交、推送、创建或更新 PR、合并、部署或[修改规则与 Skill](docs/development.md#skill-持续改进)。
+- 默认 Draft PR；授权范围（含原 Draft PR 的审查修复）见[交付流程](docs/development.md#从需求到合并)。未经明确授权不得建分支、提交、推送、创建或更新 PR、合并、部署或[修改规则与 Skill](docs/development.md#skill-持续改进)。
