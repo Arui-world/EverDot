@@ -1,3 +1,4 @@
+import { isolateBrowserStartup } from "./writer.js";
 import { tick } from "./goals.js";
 import { consumer, scanner, type Store, type Claim, type Consumer } from "./inbox.js";
 import { dispatch, enqueue } from "./outbox.js";
@@ -14,6 +15,7 @@ export function startWorker(store: Store, execute: Execute) {
   const w = consumer(store);
   let startup = true;
   const loop = scanner(async () => {
+    if (startup && store.browser && !(await isolateBrowserStartup(store))) return;
     const complete = store.approvals?.reconcile(startup);
     if (complete !== false) startup = false;
     // Finish older deliveries even if the next Session cannot be opened.

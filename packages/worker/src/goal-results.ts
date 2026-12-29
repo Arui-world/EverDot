@@ -1,3 +1,4 @@
+import { rebuild, checkBrowser, type BrowserProof } from "./browser-results.js";
 import { randomUUID } from "node:crypto";
 import {
   budget,
@@ -46,7 +47,7 @@ function proof(
 
 // Only the control rows are read again inside the transaction. No file or Pi
 // access is allowed there. Bind the result to the exact records and receipt.
-type Evidence = { revision: number; sources: string; artifact?: string };
+type Evidence = { revision: number; sources: string; artifact?: string; browser?: BrowserProof };
 export function verifyArtifact(store: Store, event: string, spec: GoalSpec) {
   if (store.db.isTransaction || !sameGrant(store.db, event)) throw Error("invalid evidence scope");
   const card = store.approvals?.byEvent(event);
@@ -58,6 +59,12 @@ function prepareEvidence(store: Store, g: GoalRow): Evidence | undefined {
   if (store.db.isTransaction) throw Error("evidence inside transaction");
   try {
     const rows = records(store, g.id);
+    if (store.browser)
+      return {
+        revision: g.revision,
+        sources: hash(JSON.stringify(rows)),
+        browser: rows.length ? rebuild(store, g, rows) : undefined,
+      };
     for (const row of rows) store.verifyOriginal(row);
     const effect = store.db
       .prepare(`SELECT s.event FROM goal_step s JOIN intent i ON i.event=s.event
@@ -101,6 +108,10 @@ function checkedManifest(store: Store, g: GoalRow, expected: number, evidence?: 
     evidence.sources !== hash(JSON.stringify(rows))
   )
     throw new GoalEvidenceConflict("original evidence unavailable");
+  if (store.browser) {
+    if (rows.length !== expected) throw new GoalEvidenceConflict("missing browser evidence");
+    return rows.length ? checkBrowser(store, g, rows, evidence.browser).manifest : "[]";
+  }
   return manifest(store, g, expected, evidence.artifact, rows);
 }
 // Rebuild from the frozen definition and the ordered evidence. Do not use
@@ -175,6 +186,23 @@ export function manifest(
   return JSON.stringify(list);
 }
 
+export function completionEvidence(
+  store: Store,
+  job: Claim,
+  task: number,
+  answer: number,
+  record: string,
+) {
+  const g = job.goal && getGoal(store.db, job.goal.id);
+  if (!store.browser || !g) throw Error("missing browser goal");
+  const row = store.db
+    .prepare(
+      `SELECT s.*,e.input,e.created,e.submission,e.state AS eventState FROM goal_step s JOIN event e ON s.event=e.id WHERE e.id=?`,
+    )
+    .get(job.id);
+  if (!row || row.record !== null) throw Error("wrong progress");
+  return rebuild(store, g, [...records(store, g.id), { ...row, task, answer, record }], true);
+}
 export function finishGoal(
   store: Store,
   job: Claim,
@@ -182,6 +210,7 @@ export function finishGoal(
   task: number,
   text: string,
   publish: (result: string) => undefined,
+  browser?: BrowserProof,
   artifact?: string,
 ) {
   const { db } = store,
@@ -192,7 +221,7 @@ export function finishGoal(
     !p ||
     !db.isTransaction ||
     job.input !== contextFor(p) ||
-    text !== answerFor(p, hash(job.input))
+    (store.browser ? !browser?.previous : text !== answerFor(p, hash(job.input)))
   )
     throw new GoalEvidenceConflict("invalid completion");
   observe(db, now);
@@ -227,11 +256,12 @@ export function finishGoal(
       .prepare(
         "UPDATE goal_step SET answer=?,record=?,digest=?,finished=? WHERE event=? AND record IS NULL",
       )
-      .run(answer, text, digest, now, job.id).changes !== 1
+      .run(answer, text, browser?.previous ?? digest, now, job.id).changes !== 1
   )
     throw new GoalEvidenceConflict("record conflict");
+  if (store.browser) checkBrowser(store, g, records(store, g.id), browser);
   if (p.ordinal < p.spec.count) {
-    manifest(store, g, p.ordinal);
+    if (!store.browser) manifest(store, g, p.ordinal);
     if (p.spec.confirmBetween) {
       db.prepare(
         "UPDATE goal SET state='waiting_input',todo=?,revision=revision+1,changed=? WHERE id=?",
@@ -239,8 +269,8 @@ export function finishGoal(
     } else scheduleNext(db, g, now);
     return;
   }
-  const list = manifest(store, g, p.spec.count, artifact);
-  const body = summary(p.spec);
+  const list = browser?.manifest ?? manifest(store, g, p.spec.count, artifact);
+  const body = browser?.body ?? summary(p.spec);
   if (!live(db, job)) throw new GoalInactive("expired");
   db.prepare("UPDATE goal SET state='completed',revision=revision+1,changed=? WHERE id=?").run(
     now,
@@ -277,7 +307,7 @@ export function deliveryAllowed(store: Store, event: string, evidence?: Evidence
         g.state === "completed" &&
         d.destination === g.id &&
         d.manifest === list &&
-        d.answer === summary(spec) &&
+        d.answer === (evidence?.browser?.body ?? summary(spec)) &&
         d.digest === hash(JSON.stringify([d.answer, list]))
       )
         return true;
@@ -344,11 +374,12 @@ export function goalView(store: Store, g: GoalRow, evidence?: Evidence) {
         delivery.digest !== hash(JSON.stringify([delivery.answer, list])))
     )
       integrity = false;
-    if (last?.evidence) {
+    if (!store.browser && last?.evidence) {
       const card = store.approvals?.byEvent(String(last.event));
       if (!card || evidence?.artifact !== hash(JSON.stringify(card))) integrity = false;
     }
-    if (delivery && delivery.answer !== summary(spec)) integrity = false;
+    if (delivery && delivery.answer !== (evidence?.browser?.body ?? summary(spec)))
+      integrity = false;
   } catch {
     integrity = false;
   }
@@ -374,6 +405,15 @@ export function goalView(store: Store, g: GoalRow, evidence?: Evidence) {
     due: g.due,
     todo: g.todo,
     steps: integrity ? steps : [],
+    objects: integrity
+      ? evidence?.browser?.objects.map((o) => ({
+          key: o.key,
+          type: o.type,
+          period: o.period,
+          digest: o.digest,
+          length: o.length,
+        }))
+      : undefined,
     blocked:
       last?.modelState === "unknown" ||
       last?.modelState === "unpriced" ||
@@ -383,6 +423,18 @@ export function goalView(store: Store, g: GoalRow, evidence?: Evidence) {
       !integrity,
     budget: {
       runs: budget(spec.maxRuns, g.runs),
+      ...(store.browser
+        ? {
+            dispatch: budget(
+              24,
+              Number(
+                db
+                  .prepare("SELECT count(*) n FROM browser_attempt WHERE event=?")
+                  .get(current?.event ?? null)?.n,
+              ),
+            ),
+          }
+        : {}),
       steps: budget(12, Number(current?.steps ?? 0), Number(current?.pending ?? 0)),
       timeMs: budget(
         1800000,
@@ -400,7 +452,10 @@ export function goalView(store: Store, g: GoalRow, evidence?: Evidence) {
           : 0,
       ),
       cost: budget(spec.maxCostMicroCny, g.used, g.reserved),
-      proposals: budget(spec.result === "private_text" ? 1 : 0, g.proposals),
+      proposals: budget(
+        spec.result === "private_text" || spec.result === "browser_register" ? 1 : 0,
+        g.proposals,
+      ),
     },
     attempts: delivery?.attempts,
     failures: delivery?.failures,

@@ -3,6 +3,10 @@ import { verifyOriginal } from "../../../packages/runtime/src/goal-store.js";
 import type { GoalRow } from "../../../packages/worker/src/goals.js";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { browserMarker, browserRoot, setupBrowser, verifyBrowser } from "./schema8.js";
+import { browserVault } from "../../../packages/evidence/src/browser-vault.js";
+import { browserPolicy } from "../../../packages/core/src/browser.js";
 import { readdirSync, lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { migrateGoals } from "./schema7.js";
@@ -64,6 +68,13 @@ export type Config = {
   auditor?: { token: string; expires: number; content: boolean; session: string };
 };
 export function openControl(config: Config) {
+  return connect(config);
+}
+export function openBrowserControl(config: Config, initialize = false) {
+  if (!config.keys || typeof initialize !== "boolean") throw Error("browser keys required");
+  return connect(config, initialize);
+}
+function connect(config: Config, initialize?: boolean) {
   const { dir, token, principal, dot, chat } = config;
   if (
     !dir ||
@@ -76,6 +87,9 @@ export function openControl(config: Config) {
     throw Error("Invalid private configuration");
   const verifier = createHash("sha256").update(token).digest("hex");
   const objects = config.keys ? vault(dir, config.keys) : undefined;
+  if (initialize === undefined && readdirSync(dir).includes(browserMarker))
+    throw Error("browser instance only");
+  const browser = initialize === undefined ? undefined : browserRoot(dir, initialize);
   if (objects) {
     const names = readdirSync(dir);
     if (names.length && !names.includes("control.db"))
@@ -85,17 +99,19 @@ export function openControl(config: Config) {
       if (!stat.isFile() || stat.nlink !== 1) throw Error("unsafe control file");
     }
   }
-  const db = new DatabaseSync(join(dir, "control.db"));
+  const path = join(dir, "control.db");
+  const db = new DatabaseSync(browser ? `${pathToFileURL(path).href}?mode=rw` : path);
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
     const session = transaction(db, () => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (browser && version !== (initialize ? 0 : 8)) throw Error("incompatible browser database");
       if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
         db.exec(schema);
         db.prepare(
           "INSERT INTO binding(id,principal,dot,chat,session,verifier) VALUES(1,?,?,?,?,?)",
         ).run(principal, dot, chat, randomUUID(), verifier);
-      } else if (typeof version !== "number" || version < 1 || version > 7)
+      } else if (typeof version !== "number" || version < 1 || version > (browser ? 8 : 7))
         throw Error("Incompatible control database");
       if (version === 0 || version === 1)
         db.exec(`
@@ -147,9 +163,13 @@ export function openControl(config: Config) {
         PRAGMA user_version=5;`);
       if (version < 6) migrate(db, version === 0, !!objects);
       if (version < 7) migrateGoals(db);
+      if (browser) {
+        if (initialize) setupBrowser(db, browser.binding);
+        verifyBrowser(db, browser.binding);
+      }
       if (
         db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode !==
-        (objects ? policy : "readonly")
+        (browser ? browserPolicy : objects ? policy : "readonly")
       )
         throw Error("mode mismatch");
       const row = db
@@ -157,7 +177,7 @@ export function openControl(config: Config) {
           "SELECT session FROM binding WHERE id=1 AND principal=? AND dot=? AND chat=? AND verifier=?",
         )
         .get(principal, dot, chat, verifier);
-      if (objects) checkKeyRing(db, objects.identifiers, true);
+      if (objects) checkKeyRing(db, objects.identifiers, !browser || !!initialize);
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
@@ -165,6 +185,7 @@ export function openControl(config: Config) {
     if (db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal")
       throw Error("WAL unavailable");
     function authorized() {
+      if (browser && !browser.current()) return false;
       return !!db
         .prepare(
           "SELECT 1 FROM binding WHERE id=1 AND enabled=1 AND session=? AND principal=? AND dot=? AND chat=? AND verifier=?",
@@ -172,6 +193,7 @@ export function openControl(config: Config) {
         .get(session, principal, dot, chat, verifier);
     }
     function accept(msg: Message) {
+      if (browser) return null;
       return transaction(db, () => {
         if (!authorized()) return null;
         const existing = db
@@ -200,7 +222,11 @@ export function openControl(config: Config) {
       session,
       verifyOriginal: (row: Record<string, unknown>) =>
         verifyOriginal(join(dir, `${session}.sqlite`), session, row),
-      approvals: objects ? ledger(db, (fn) => transaction(db, fn), session, objects) : undefined,
+      browser:
+        browser && config.keys ? { ...browser, vault: browserVault(dir, config.keys) } : undefined,
+      approvals: objects
+        ? ledger(db, (fn) => transaction(db, fn), session, objects, browser)
+        : undefined,
       authorized,
       write: <T>(fn: () => T) => transaction(db, fn),
     };

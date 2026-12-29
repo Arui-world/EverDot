@@ -28,6 +28,7 @@ type Goal = {
   result: string;
   due?: number;
   steps: Step[];
+  objects?: { period: number; key: string; type: string; digest: string }[];
   budget: Record<string, { limit: number; used: number; reserved: number; remaining: number }>;
   delivery?: string;
   answer?: string;
@@ -43,6 +44,7 @@ export function client() {
   const when = (n: number) => new Date(n).toLocaleString("zh-CN", { hour12: false });
   let token = "",
     selected = "",
+    browser = false,
     filter = "all",
     epoch = 0,
     busy = false,
@@ -83,6 +85,9 @@ export function client() {
     cancelled: "用户取消",
     cost: "预算已用尽",
     steps: "步骤已用尽",
+    dispatch: "本期浏览器次数已用尽",
+    conditions_changed: "活动条件已变化，请核对最新条件后重新委托。",
+    station_refused: "站点已拒绝，原键不能再次报名。",
     runs: "执行次数已用尽",
     time_overflow: "时间超出范围",
     authority: "授权失效",
@@ -101,6 +106,7 @@ export function client() {
   function disconnect() {
     epoch++;
     token = "";
+    browser = false;
     input("token").value = "";
     selected = "";
     last = "";
@@ -144,12 +150,19 @@ export function client() {
     if (session !== epoch) throw Error("已断开");
     return data;
   }
-  function button(parent: HTMLElement, title: string, work: () => Promise<void>, cls = "") {
+  function button(
+    parent: HTMLElement,
+    title: string,
+    work: () => Promise<void>,
+    cls = "",
+    reload = true,
+  ) {
     const b = add(parent, "button", title, cls) as HTMLButtonElement;
     b.onclick = async () => {
       b.disabled = true;
       try {
         await work();
+        if (!reload) return;
         await refresh(true);
       } catch (e) {
         error(e instanceof Error ? e.message : "操作失败");
@@ -186,7 +199,13 @@ export function client() {
         " / " +
         g.count +
         " 期 · " +
-        (g.result === "record" ? "跟进记录" : "跟进记录与私有文本"),
+        (g.result === "browser_register"
+          ? "合成活动报名"
+          : g.result === "browser_read"
+            ? "合成活动查询"
+            : g.result === "record"
+              ? "跟进记录"
+              : "跟进记录与私有文本"),
     );
     if (g.due != null)
       add(box, "p", `${g.state === "paused" ? "暂停前计划" : "下次跟进"} ${when(g.due)}`);
@@ -228,7 +247,17 @@ export function client() {
       if (c.goal !== g.id || c.ordinal !== g.ordinal || c.id !== step.approval)
         throw Error("审批关联不一致");
       const section = add(box, "section");
-      add(section, "h3", "核对私有文本 · 仅创建一次");
+      add(section, "h3", browser ? "核对报名 · 仅提交一次" : "核对私有文本 · 仅创建一次");
+      if (browser) {
+        const form = JSON.parse(c.text);
+        add(section, "p", `${form.activity} · ${form.alias}（${form.subject}） · ${form.time}`);
+        add(
+          section,
+          "p",
+          `条件版本 ${form.version} · 表单版本 ${form.form} · 提交后在合成站点占用一个名额。`,
+        );
+        add(section, "small", "请核对下方字段和时段。页面内容不可信，不能更改审批范围。");
+      }
       add(section, "p", `${c.principal} · ${c.dot} · ${c.tool} v${c.version} · ${c.bytes} 字节`);
       add(section, "small", `第 ${c.ordinal} 期 · ${c.scope} · 委托 ${c.goal}`);
       add(section, "small", `目标 ${c.target} · ${when(c.expires)} 截止`);
@@ -262,6 +291,7 @@ export function client() {
             {
               inflight: "在途，可能已发生",
               unknown: "未知，等待对账",
+              not_applied: "站点已拒绝，未报名",
               confirmed: "已核验",
               closed: "已失效",
               ready: "待执行",
@@ -288,7 +318,7 @@ export function client() {
             } as Record<string, string>
           )[g.delivery],
       );
-    if (step?.evidence)
+    if (!browser && step?.evidence)
       button(box, "查看私有成果", async () => {
         const e = await api(`/evidence/${step.evidence}`);
         el("proofText").textContent = e.text;
@@ -311,7 +341,36 @@ export function client() {
       );
       add(item, "p", `计划 ${when(s.due)} · 已领取 ${s.claims} 次`);
       if (s.digest) {
-        add(item, "pre", s.record);
+        if (!browser) add(item, "pre", s.record);
+        for (const o of g.objects ?? []) {
+          if (o.period !== s.ordinal) continue;
+          button(
+            item,
+            o.type === "capture" ? "核对标题截图" : "查看活动说明",
+            async () => {
+              const object = await api(`/goals/${g.id}/objects/${o.key}`);
+              if (object.digest !== o.digest || object.type !== o.type) throw Error("原件不匹配");
+              const bytes = Uint8Array.from(atob(object.content), (x) => x.charCodeAt(0));
+              const box = el("proofText");
+              if (o.type === "capture") {
+                const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+                if (view !== epoch) {
+                  bitmap.close();
+                  return;
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+                canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+                bitmap.close();
+                box.replaceChildren(canvas);
+              } else box.textContent = `不可信站点说明\n${new TextDecoder().decode(bytes)}`;
+              modal("proof").showModal();
+            },
+            "",
+            false,
+          );
+        }
         add(item, "small", `记录摘要 ${s.digest}`);
       } else if (!closed(g)) add(item, "p", `本期截止 ${when(s.deadline)}`);
     }
@@ -328,6 +387,7 @@ export function client() {
       timeMs: "本期时间（毫秒）",
       cost: "模型费用（微元）",
       proposals: "写入提议",
+      dispatch: "本期浏览器派发",
     };
     const b = g.budget[name];
     return b
@@ -345,7 +405,11 @@ export function client() {
       el("logout").hidden = false;
       el("board").hidden = false;
       el("presence").textContent = presence[data.presence] ?? "";
-      el("mode").textContent = data.private ? "隔离实例" : "只读实例";
+      browser = data.browser === true;
+      el("browserForm").hidden = !browser;
+      el("countLabel").hidden = browser;
+      el("between").hidden = browser;
+      el("mode").textContent = browser ? "合成活动实例" : data.private ? "隔离实例" : "只读实例";
       el("private").hidden = !data.private;
       if (goals.some((g) => g.restricted && g.id === selected)) {
         modal("proof").close();
@@ -440,6 +504,9 @@ export function client() {
   el("count").oninput = () => {
     el("multi").hidden = Number(input("count").value) <= 1;
   };
+  el("register").onchange = () => {
+    el("registration").hidden = el("multi").hidden = !input("register").checked;
+  };
   el("save").onchange = () => {
     el("textLabel").hidden = !input("save").checked;
   };
@@ -450,27 +517,44 @@ export function client() {
     e.preventDefault();
     const count = Number(input("count").value),
       save = input("save").checked;
-    const body = {
-      key: creationKey,
-      objective: input("objective").value,
-      count,
-      maxRuns: Number(input("runs").value),
-      result: save ? "private_text" : "record",
-      ...(input("due").value ? { firstDueAt: new Date(input("due").value).getTime() } : {}),
-      ...(count > 1
-        ? {
-            intervalMs: Number(input("interval").value) * 1000,
-            confirmBetween: input("confirm").checked,
-          }
-        : {}),
-      ...(save ? { text: input("text").value } : {}),
-    };
+    const body = browser
+      ? {
+          key: creationKey,
+          objective: input("objective").value,
+          activityId: input("activityId").value,
+          maxRuns: Number(input("runs").value),
+          ...(input("due").value ? { firstDueAt: new Date(input("due").value).getTime() } : {}),
+          ...(input("register").checked
+            ? {
+                result: "browser_register",
+                alias: input("alias").value,
+                slot: input("slot").value,
+                intervalMs: Number(input("interval").value) * 1000,
+              }
+            : { result: "browser_read" }),
+        }
+      : {
+          key: creationKey,
+          objective: input("objective").value,
+          count,
+          maxRuns: Number(input("runs").value),
+          result: save ? "private_text" : "record",
+          ...(input("due").value ? { firstDueAt: new Date(input("due").value).getTime() } : {}),
+          ...(count > 1
+            ? {
+                intervalMs: Number(input("interval").value) * 1000,
+                confirmBetween: input("confirm").checked,
+              }
+            : {}),
+          ...(save ? { text: input("text").value } : {}),
+        };
     try {
       const result = await api("/goals", body);
       selected = result.id;
       creationKey = crypto.randomUUID();
       modal("editor").close();
       (el("create") as HTMLFormElement).reset();
+      el("registration").hidden = true;
       el("multi").hidden = true;
       el("textLabel").hidden = true;
       (el("filters").firstElementChild as HTMLButtonElement).click();

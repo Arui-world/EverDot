@@ -28,7 +28,7 @@ export function validateKeys(keys: Keys) {
     }
   }
 }
-function root(dir: string) {
+export function root(dir: string) {
   const info = lstatSync(dir, { bigint: true });
   if (
     !info.isDirectory() ||

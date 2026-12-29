@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import { serve } from "@hono/node-server";
 import { execute } from "../../../packages/runtime/src/session.js";
 import { startWorker } from "../../../packages/worker/src/pump.js";
+import { openBrowserControl } from "./control.js";
 import { createApi } from "./api.js";
 import { reconcileExisting } from "./reconcile.js";
 
@@ -13,7 +14,13 @@ function main() {
     EVERDOT_PORT: portText = "3090",
   } = process.env;
   const mode = process.env.EVERDOT_MODE ?? "readonly";
-  if (!dir || !isAbsolute(dir) || !["private", "readonly", "reconcile"].includes(mode))
+  if (
+    !dir ||
+    !isAbsolute(dir) ||
+    !["private", "readonly", "reconcile", "browser-init", "browser", "browser-reconcile"].includes(
+      mode,
+    )
+  )
     throw Error("invalid mode");
   const keys = mode !== "readonly" ? JSON.parse(process.env.EVERDOT_KEYS ?? "") : undefined;
   if (mode !== "readonly" && !keys) throw Error("missing keys");
@@ -21,8 +28,22 @@ function main() {
     reconcileExisting(dir, keys);
     return;
   }
+  if (mode === "browser-reconcile" || mode === "browser-init") {
+    if (!token || model !== "local") throw Error("invalid browser configuration");
+    const store = openBrowserControl(
+      { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys },
+      mode === "browser-init",
+    );
+    try {
+      if (mode === "browser-reconcile" && !store.approvals?.reconcile(true))
+        throw Error("writer busy");
+    } finally {
+      store.db.close();
+    }
+    return;
+  }
   const auditor =
-    mode === "private" && process.env.EVERDOT_AUDITOR
+    (mode === "private" || mode === "browser") && process.env.EVERDOT_AUDITOR
       ? JSON.parse(process.env.EVERDOT_AUDITOR)
       : undefined;
   const port = Number(portText);
@@ -39,6 +60,7 @@ function main() {
   const { control, app } = createApi(
     { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys, auditor },
     () => loop.wake(),
+    mode === "browser" ? "open" : undefined,
   );
   const loop = startWorker(control, execute);
   const server = serve(

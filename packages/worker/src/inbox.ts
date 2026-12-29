@@ -7,6 +7,12 @@ import { claimGoal, GoalEvidenceConflict, GoalInactive, type Work } from "./goal
 import type { Ledger } from "./ledger.js";
 export type Store = {
   approvals?: Ledger;
+  browser?: {
+    instance: string;
+    site: string;
+    current(): boolean;
+    vault: ReturnType<typeof import("../../evidence/src/browser-vault.js").browserVault>;
+  };
   db: DatabaseSync;
   session: string;
   verifyOriginal(row: Record<string, unknown>): void;

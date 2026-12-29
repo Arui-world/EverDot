@@ -3,6 +3,8 @@ import { goalView, prepareViews } from "../../../packages/worker/src/goal-result
 import type { GoalRow } from "../../../packages/worker/src/goals.js";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { parseBrowserGoal } from "../../../packages/core/src/browser.js";
+import { browserEvidence } from "../../../packages/worker/src/browser-evidence.js";
 import { parseAction, parseGoal } from "../../../packages/core/src/goal.js";
 import { command } from "../../../packages/worker/src/goals.js";
 import type { Control } from "./control.js";
@@ -38,9 +40,41 @@ export function goalRoutes(app: Hono, store: Control, wake: () => void) {
               : goals.some((g) => g.state === "ready")
                 ? "scheduled"
                 : "idle";
-      return c.json({ goals, presence, private: !!store.approvals });
+      return c.json({
+        goals,
+        presence,
+        private: !!store.approvals && !store.browser,
+        ...(store.browser ? { browser: true } : {}),
+      });
     });
   });
+  if (store.browser)
+    app.get("/goals/:id/objects/:key", (c) => {
+      const id = c.req.param("id"),
+        key = c.req.param("key");
+      const proof = prepareViews(store, id, false).get(id);
+      const object = proof?.browser?.objects.find((o) => o.key === key);
+      if (!store.browser || !object) return c.json({ error: "not_found" }, 404);
+      const check = () => {
+        const row = store.db.prepare("SELECT * FROM goal WHERE id=?").get(id) as
+          | GoalRow
+          | undefined;
+        if (!row || !store.authorized()) throw Error("unavailable");
+        const view = goalView(store, row, proof);
+        if (!("objects" in view) || !view.objects?.some((o) => o.key === key))
+          throw Error("unavailable");
+      };
+      const bytes = browserEvidence(store, store.browser.vault).read(object, check);
+      return store.write(() => {
+        check();
+        store.approvals?.audit(object.event, null, "user", "browser_object_read");
+        return c.json({
+          type: object.type,
+          digest: object.digest,
+          content: bytes.toString("base64"),
+        });
+      });
+    });
   for (const path of ["/goals", "/goals/:id/actions"]) {
     app.post(
       path,
@@ -55,7 +89,11 @@ export function goalRoutes(app: Hono, store: Control, wake: () => void) {
           return c.json({ error: "invalid" }, 400);
         }
         const target = c.req.param("id");
-        const body = target ? parseAction(raw) : parseGoal(raw, !!store.approvals);
+        const body = target
+          ? parseAction(raw)
+          : store.browser
+            ? parseBrowserGoal(raw)
+            : parseGoal(raw, !!store.approvals);
         if (!body) return c.json({ error: "invalid" }, 400);
         const result = command(store, body, target);
         if (result.status === 202)

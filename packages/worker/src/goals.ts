@@ -12,6 +12,7 @@ import {
   type GoalSpec,
 } from "../../core/src/goal.js";
 import type { Claim, Store } from "./inbox.js";
+import { browserPolicy, canonicalBrowserGoal } from "../../core/src/browser.js";
 
 export type GoalRow = {
   id: string;
@@ -101,6 +102,13 @@ export function command(store: Store, body: GoalSpec | Action, target?: string, 
     const now = at ?? Date.now();
     const auth = currentAuthority(db);
     const kind = "action" in body ? body.action : "create";
+    if (!("action" in body)) {
+      const browser =
+        db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode === browserPolicy;
+      if (body.result === "browser_read" || body.result === "browser_register") {
+        if (!browser || !canonicalBrowserGoal(body)) return { status: 400 };
+      } else if (browser) return { status: 400 };
+    }
     const payload = JSON.stringify([target ?? null, body]);
     const old = db
       .prepare("SELECT * FROM goal_command WHERE authority=? AND kind=? AND key=?")
@@ -215,6 +223,9 @@ export function tick(store: Store, at?: number) {
         cutoff = now;
         db.prepare(`UPDATE approval SET state='expired',revision=revision+1 WHERE state IN ('pending','approved') AND id IN
  (SELECT i.id FROM intent i JOIN goal_step s ON s.event=i.event WHERE i.expires<=?)`).run(now);
+        db.exec(
+          "UPDATE effect SET status='closed',version=version+1 WHERE status='ready' AND id IN (SELECT id FROM approval WHERE state='expired')",
+        );
         for (const row of db
           .prepare(`SELECT s.goal FROM goal_step s JOIN goal g ON g.id=s.goal AND g.ordinal=s.ordinal
  WHERE s.record IS NULL AND s.deadline<=? AND g.state NOT IN ('completed','stopped','cancelled')`)
