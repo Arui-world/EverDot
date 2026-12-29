@@ -1,0 +1,7 @@
+# Match Biome's LF output for the paths checked by npm run format.
+/apps/**/*.ts text eol=lf
+/apps/**/*.json text eol=lf
+/packages/**/*.ts text eol=lf
+/packages/**/*.json text eol=lf
+/tests/app/**/*.mjs text eol=lf
+/scripts/app-test.mjs text eol=lf
