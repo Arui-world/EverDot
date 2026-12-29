@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { claimGoal, GoalEvidenceConflict, GoalInactive, type Work } from "./goals.js";
 import type { Ledger } from "./ledger.js";
 export type Store = {
+  memory?: import("../../memory/src/store.js").Memory;
   approvals?: Ledger;
   browser?: {
     instance: string;

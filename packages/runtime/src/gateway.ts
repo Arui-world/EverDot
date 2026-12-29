@@ -1,3 +1,4 @@
+import { memoryTool } from "../../core/src/memory.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   fauxAssistantMessage,
@@ -55,19 +56,30 @@ export function privateModel(
     if (attempt === null) return fail();
     options.checkpoint?.("generation");
     const last = messages.at(-1);
-    const save = job.input.startsWith("/save ");
+    const memory = book.memory;
+    const save = memory ? !!memory.change(job.id) : job.input.startsWith("/save ");
     const response =
       save && !card && last?.role === "user"
         ? fauxAssistantMessage(
-            fauxToolCall(privateName, { text: job.input.slice(6) }, { id: `save-${job.id}` }),
+            fauxToolCall(
+              memory ? memoryTool : privateName,
+              { text: memory ? job.input : job.input.slice(6) },
+              { id: `save-${job.id}` },
+            ),
             { stopReason: "toolUse" },
           )
         : fauxAssistantMessage(
-            card?.status === "confirmed"
-              ? "已保存私有文本。"
-              : save
-                ? "未写入私有文本。"
-                : "本地模式仅支持 /save 文本。",
+            memory
+              ? save
+                ? card?.status === "confirmed"
+                  ? "memory_confirmed"
+                  : "memory_not_applied"
+                : "已记录消息"
+              : card?.status === "confirmed"
+                ? "已保存私有文本。"
+                : save
+                  ? "未写入私有文本。"
+                  : "本地模式仅支持 /save 文本。",
           );
     audit.finish(attempt, "returned");
     return response;
@@ -83,7 +95,7 @@ export function gateway(
   options: Execution,
   browser?: import("./browser.js").BrowserRunner,
 ) {
-  const toolName = browser ? browserTool : privateName;
+  const toolName = book.memory ? memoryTool : browser ? browserTool : privateName;
   const registry = createRegistry();
   let bound: number | undefined;
   async function source(task: TaskId, conversation: ConversationId, call: string, args: unknown) {
@@ -132,9 +144,11 @@ export function gateway(
   const sleep = () => ({ sleep: { signals: [resumeGoal.key(parkKey())] } });
   const tool = defineTool({
     name: toolName,
-    description: browser
-      ? "Perform the next activity operation"
-      : "Create one private text artifact",
+    description: book.memory
+      ? "Apply one authorized memory change"
+      : browser
+        ? "Perform the next activity operation"
+        : "Create one private text artifact",
     parameters: obj({ text: str() }),
     callers: ["model"],
     replay: "safe",
@@ -202,7 +216,7 @@ export function gateway(
   // replace the gate without changing the agent's extension or tool count.
   Object.freeze(gate.handlers);
   const extension = defineExtension({
-    name: browser ? "activity" : "private",
+    name: book.memory ? "memory" : browser ? "activity" : "private",
     tools: Object.freeze([Object.freeze(tool)]),
     hooks: Object.freeze([Object.freeze(gate)]),
   });

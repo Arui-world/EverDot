@@ -15,6 +15,7 @@ export function goalRoutes(app: Hono, store: Control, wake: () => void) {
     const evidence = prepareViews(store, id, false);
     return store.write(() => {
       if (!store.authorized()) return c.json({ error: "denied" }, 401);
+      store.memory?.tick();
       const rows = store.db
         .prepare(`SELECT g.* FROM goal g JOIN binding b ON g.session=b.session AND g.dot=b.dot AND g.chat=b.chat AND g.principal=b.principal
  WHERE (? IS NULL OR g.id=?) ORDER BY g.created DESC,g.id`)
@@ -43,7 +44,8 @@ export function goalRoutes(app: Hono, store: Control, wake: () => void) {
       return c.json({
         goals,
         presence,
-        private: !!store.approvals && !store.browser,
+        private: !!store.approvals && !store.browser && !store.memory,
+        ...(store.memory ? { memory: true } : {}),
         ...(store.browser ? { browser: true } : {}),
       });
     });
@@ -93,7 +95,7 @@ export function goalRoutes(app: Hono, store: Control, wake: () => void) {
           ? parseAction(raw)
           : store.browser
             ? parseBrowserGoal(raw)
-            : parseGoal(raw, !!store.approvals);
+            : parseGoal(raw, !!store.approvals && !store.memory, !!store.memory);
         if (!body) return c.json({ error: "invalid" }, 400);
         const result = command(store, body, target);
         if (result.status === 202)

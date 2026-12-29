@@ -5,7 +5,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { Config, Control } from "./control.js";
 import type { Decision } from "../../../packages/core/src/approval.js";
 
-function parse(raw: string, query: boolean): Decision | undefined {
+export function parse(raw: string, query: boolean): Decision | undefined {
   const body = JSON.parse(raw);
   if (!body || typeof body !== "object" || Array.isArray(body)) return;
   // This grammar only accepts a flat object of primitives. Count key tokens before
@@ -69,62 +69,80 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
   };
   const denied = (c: Context) => c.json({ error: "denied" }, 401);
   const missing = (c: Context) => c.json({ error: "not_found" }, 404);
-  app.get("/messages/:id/approvals", (c) =>
-    s.write(() => {
-      const access = auth(c);
-      if (!access) return denied(c);
-      const event = c.req.param("id");
-      if (!db.prepare("SELECT 1 FROM event WHERE id=? AND box=1").get(event)) return missing(c);
-      if (!sameGrant(db, event)) return missing(c);
-      const card = book.byEvent(event);
-      if (card) book.audit(event, null, access.actor, "view");
-      return c.json(card ? [book.readCard(card, access.actor).detail] : []);
-    }),
-  );
-  app.get("/approvals/:id", (c) =>
-    s.write(() => {
-      const access = auth(c);
-      if (!access) return denied(c);
-      const card = book.byId(c.req.param("id"));
-      if (!card || !sameGrant(db, card.event)) return missing(c);
-      book.audit(card.event, null, access.actor, "view");
-      const link = db.prepare("SELECT goal,ordinal FROM goal_step WHERE event=?").get(card.event);
-      return c.json({ ...book.readCard(card, access.actor).detail, ...link });
-    }),
-  );
-  for (const operation of ["decisions", "reconcile"]) {
-    app.post(
-      `/approvals/:id/${operation}`,
-      async (c, next) => {
-        if (!auth(c)) return denied(c);
-        await next();
-      },
-      bodyLimit({ maxSize: 4096, onError: (c) => c.json({ error: "too_large" }, 413) }),
-      async (c) => {
-        if (c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json")
-          return c.json({ error: "invalid" }, 415);
-        let d: Decision | undefined;
-        try {
-          d = parse(
-            new TextDecoder("utf-8", { fatal: true }).decode(await c.req.arrayBuffer()),
-            operation === "reconcile",
-          );
-        } catch {}
-        if (!d) return c.json({ error: "invalid" }, 400);
-        const decision = d;
-        const result = s.write(() =>
-          auth(c) ? book.decision(c.req.param("id") ?? "", decision) : undefined,
-        );
-        if (result === undefined) return denied(c);
-        if (result === null) return missing(c);
-        if (!result) return c.json({ error: "conflict" }, 409);
-        if (!result.duplicate)
-          void Promise.resolve()
-            .then(wake)
-            .catch(() => {});
-        return c.json(result);
-      },
+  if (s.memory) {
+    for (const path of [
+      "/messages/:id/approvals",
+      "/approvals/:id",
+      "/approvals/:id/decisions",
+      "/approvals/:id/reconcile",
+      "/evidence/:id",
+    ]) {
+      app.all(path, (c) =>
+        s.write(() => {
+          if (!auth(c, true)) return denied(c);
+          s.memory?.tick();
+          return missing(c);
+        }),
+      );
+    }
+  } else {
+    app.get("/messages/:id/approvals", (c) =>
+      s.write(() => {
+        const access = auth(c);
+        if (!access) return denied(c);
+        const event = c.req.param("id");
+        if (!db.prepare("SELECT 1 FROM event WHERE id=? AND box=1").get(event)) return missing(c);
+        if (!sameGrant(db, event)) return missing(c);
+        const card = book.byEvent(event);
+        if (card) book.audit(event, null, access.actor, "view");
+        return c.json(card ? [book.readCard(card, access.actor).detail] : []);
+      }),
     );
+    app.get("/approvals/:id", (c) =>
+      s.write(() => {
+        const access = auth(c);
+        if (!access) return denied(c);
+        const card = book.byId(c.req.param("id"));
+        if (!card || !sameGrant(db, card.event)) return missing(c);
+        book.audit(card.event, null, access.actor, "view");
+        const link = db.prepare("SELECT goal,ordinal FROM goal_step WHERE event=?").get(card.event);
+        return c.json({ ...book.readCard(card, access.actor).detail, ...link });
+      }),
+    );
+    for (const operation of ["decisions", "reconcile"]) {
+      app.post(
+        `/approvals/:id/${operation}`,
+        async (c, next) => {
+          if (!auth(c)) return denied(c);
+          await next();
+        },
+        bodyLimit({ maxSize: 4096, onError: (c) => c.json({ error: "too_large" }, 413) }),
+        async (c) => {
+          if (c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json")
+            return c.json({ error: "invalid" }, 415);
+          let d: Decision | undefined;
+          try {
+            d = parse(
+              new TextDecoder("utf-8", { fatal: true }).decode(await c.req.arrayBuffer()),
+              operation === "reconcile",
+            );
+          } catch {}
+          if (!d) return c.json({ error: "invalid" }, 400);
+          const decision = d;
+          const result = s.write(() =>
+            auth(c) ? book.decision(c.req.param("id") ?? "", decision) : undefined,
+          );
+          if (result === undefined) return denied(c);
+          if (result === null) return missing(c);
+          if (!result) return c.json({ error: "conflict" }, 409);
+          if (!result.duplicate)
+            void Promise.resolve()
+              .then(wake)
+              .catch(() => {});
+          return c.json(result);
+        },
+      );
+    }
   }
   app.get("/audit/runs/:id", (c) =>
     s.write(() => {
@@ -138,6 +156,17 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       const card = book.byEvent(event);
       book.audit(event, run, access.actor, "audit_read");
       const delivery = db.prepare("SELECT state,attempts FROM outbox WHERE event=?").get(event);
+      if (s.memory) {
+        s.memory.tick();
+        return c.json({
+          event,
+          run,
+          state: card?.state,
+          at: card?.created,
+          effect: card?.status,
+          delivery,
+        });
+      }
       const view = card && book.readCard(card, access.actor, run, access.content);
       const verified = view?.verified;
       const history = db
@@ -197,25 +226,26 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       });
     }),
   );
-  app.get("/evidence/:id", (c) =>
-    s.write(() => {
-      const access = auth(c, true);
-      if (!access) return denied(c);
-      const id = db.prepare("SELECT id FROM intent WHERE target=?").get(c.req.param("id"))?.id;
-      const card = typeof id === "string" ? book.byId(id) : null;
-      if (
-        s.browser ||
-        !card ||
-        !sameGrant(db, card.event) ||
-        card.status !== "confirmed" ||
-        !access.content
-      )
-        return missing(c);
-      const { verified: obj } = book.readCard(card, access.actor, null, false);
-      if (!obj) return c.json({ error: "integrity_error" }, 503);
-      book.audit(card.event, null, access.actor, "evidence_read");
-      if (!auth(c, true)) return denied(c);
-      return c.json(obj);
-    }),
-  );
+  if (!s.memory)
+    app.get("/evidence/:id", (c) =>
+      s.write(() => {
+        const access = auth(c, true);
+        if (!access) return denied(c);
+        const id = db.prepare("SELECT id FROM intent WHERE target=?").get(c.req.param("id"))?.id;
+        const card = typeof id === "string" ? book.byId(id) : null;
+        if (
+          s.browser ||
+          !card ||
+          !sameGrant(db, card.event) ||
+          card.status !== "confirmed" ||
+          !access.content
+        )
+          return missing(c);
+        const { verified: obj } = book.readCard(card, access.actor, null, false);
+        if (!obj) return c.json({ error: "integrity_error" }, 503);
+        book.audit(card.event, null, access.actor, "evidence_read");
+        if (!auth(c, true)) return denied(c);
+        return c.json(obj);
+      }),
+    );
 }

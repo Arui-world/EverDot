@@ -23,6 +23,11 @@ import {
   type GoalRow,
 } from "./goals.js";
 
+function inputProof(store: Store, p: Progress, event: string, input: string) {
+  if (p.spec.result !== "memory") return hash(input);
+  if (!store.memory) throw new GoalEvidenceConflict("memory unavailable");
+  return store.memory.checked(event, input);
+}
 export function records(store: Store, id: string) {
   return store.db
     .prepare(`SELECT s.*,e.input,e.created,e.submission,e.task,e.state AS eventState,r.digest AS requestDigest, r.receipt AS response FROM goal_step s JOIN event e ON e.id=s.event
@@ -132,7 +137,7 @@ export function manifest(
   for (const [index, s] of items.entries()) {
     const p: Progress = { id: g.id, spec, ordinal: index + 1, previous, confirmation };
     const input = contextFor(p),
-      text = answerFor(p, hash(input));
+      text = answerFor(p, inputProof(store, p, String(s.event), input));
     const digest = proof(
       p,
       String(s.event),
@@ -221,7 +226,9 @@ export function finishGoal(
     !p ||
     !db.isTransaction ||
     job.input !== contextFor(p) ||
-    (store.browser ? !browser?.previous : text !== answerFor(p, hash(job.input)))
+    (store.browser
+      ? !browser?.previous
+      : text !== answerFor(p, inputProof(store, p, job.id, job.input)))
   )
     throw new GoalEvidenceConflict("invalid completion");
   observe(db, now);

@@ -1,3 +1,6 @@
+import { memory as createMemory } from "../../../packages/memory/src/store.js";
+import { memoryPolicy } from "../../../packages/core/src/memory.js";
+import { marker, memoryRoot, setup } from "../../../packages/memory/src/schema.js";
 import { goalView, prepareViews } from "../../../packages/worker/src/goal-results.js";
 import { verifyOriginal } from "../../../packages/runtime/src/goal-store.js";
 import type { GoalRow } from "../../../packages/worker/src/goals.js";
@@ -74,7 +77,11 @@ export function openBrowserControl(config: Config, initialize = false) {
   if (!config.keys || typeof initialize !== "boolean") throw Error("browser keys required");
   return connect(config, initialize);
 }
-function connect(config: Config, initialize?: boolean) {
+export function openMemoryControl(config: Config, init = false) {
+  if (!config.keys) throw Error("memory keys required");
+  return connect(config, undefined, init);
+}
+function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
   const { dir, token, principal, dot, chat } = config;
   if (
     !dir ||
@@ -89,6 +96,10 @@ function connect(config: Config, initialize?: boolean) {
   const objects = config.keys ? vault(dir, config.keys) : undefined;
   if (initialize === undefined && readdirSync(dir).includes(browserMarker))
     throw Error("browser instance only");
+  if (memoryInit === undefined && readdirSync(dir).includes(marker))
+    throw Error("memory instance only");
+  const memoryDir = memoryInit === undefined ? undefined : memoryRoot(dir, memoryInit);
+  let workspace = "";
   const browser = initialize === undefined ? undefined : browserRoot(dir, initialize);
   if (objects) {
     const names = readdirSync(dir);
@@ -100,18 +111,23 @@ function connect(config: Config, initialize?: boolean) {
     }
   }
   const path = join(dir, "control.db");
-  const db = new DatabaseSync(browser ? `${pathToFileURL(path).href}?mode=rw` : path);
+  const db = new DatabaseSync(browser || memoryDir ? `${pathToFileURL(path).href}?mode=rw` : path);
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
     const session = transaction(db, () => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (memoryDir && version !== (memoryInit ? 0 : 9)) throw Error("wrong memory schema");
       if (browser && version !== (initialize ? 0 : 8)) throw Error("incompatible browser database");
       if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
         db.exec(schema);
         db.prepare(
           "INSERT INTO binding(id,principal,dot,chat,session,verifier) VALUES(1,?,?,?,?,?)",
         ).run(principal, dot, chat, randomUUID(), verifier);
-      } else if (typeof version !== "number" || version < 1 || version > (browser ? 8 : 7))
+      } else if (
+        typeof version !== "number" ||
+        version < 1 ||
+        version > (memoryDir ? 9 : browser ? 8 : 7)
+      )
         throw Error("Incompatible control database");
       if (version === 0 || version === 1)
         db.exec(`
@@ -163,13 +179,14 @@ function connect(config: Config, initialize?: boolean) {
         PRAGMA user_version=5;`);
       if (version < 6) migrate(db, version === 0, !!objects);
       if (version < 7) migrateGoals(db);
+      if (memoryDir) workspace = setup(db, memoryDir.identity, !!memoryInit);
       if (browser) {
         if (initialize) setupBrowser(db, browser.binding);
         verifyBrowser(db, browser.binding);
       }
       if (
         db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode !==
-        (browser ? browserPolicy : objects ? policy : "readonly")
+        (memoryDir ? memoryPolicy : browser ? browserPolicy : objects ? policy : "readonly")
       )
         throw Error("mode mismatch");
       const row = db
@@ -177,14 +194,17 @@ function connect(config: Config, initialize?: boolean) {
           "SELECT session FROM binding WHERE id=1 AND principal=? AND dot=? AND chat=? AND verifier=?",
         )
         .get(principal, dot, chat, verifier);
-      if (objects) checkKeyRing(db, objects.identifiers, !browser || !!initialize);
+      if (objects)
+        checkKeyRing(db, objects.identifiers, memoryDir ? !!memoryInit : !browser || !!initialize);
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
     });
     if (db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal")
       throw Error("WAL unavailable");
+    const memory = objects && memoryDir ? createMemory(db, objects, session, workspace) : undefined;
     function authorized() {
+      if (memoryDir && !memoryDir.current()) return false;
       if (browser && !browser.current()) return false;
       return !!db
         .prepare(
@@ -218,6 +238,7 @@ function connect(config: Config, initialize?: boolean) {
       });
     }
     const store = {
+      memory,
       db,
       session,
       verifyOriginal: (row: Record<string, unknown>) =>
@@ -225,22 +246,23 @@ function connect(config: Config, initialize?: boolean) {
       browser:
         browser && config.keys ? { ...browser, vault: browserVault(dir, config.keys) } : undefined,
       approvals: objects
-        ? ledger(db, (fn) => transaction(db, fn), session, objects, browser)
+        ? ledger(db, (fn) => transaction(db, fn), session, objects, browser, memory)
         : undefined,
       authorized,
       write: <T>(fn: () => T) => transaction(db, fn),
     };
     function read(id?: string) {
       const evidence = prepareViews(store, id ?? null, true);
-      db.exec("BEGIN");
+      db.exec(memory ? "BEGIN IMMEDIATE" : "BEGIN");
       try {
+        memory?.tick();
         if (!authorized()) return null;
         const select = objects
           ? `SELECT m.seq,m.id,m.input,CASE WHEN x.status IN ('unknown','inflight') THEN x.status
           WHEN a.state='pending' THEN 'waiting_approval' ELSE m.state END state,m.error,m.answer,
           i.id approval,x.status effect,coalesce(o.state,'not_delivered') delivery
           FROM messages m LEFT JOIN intent i ON i.event=m.id LEFT JOIN approval a ON a.id=i.id
-          LEFT JOIN effect x ON x.id=i.id LEFT JOIN outbox o ON o.event=m.id WHERE m.box=1 AND NOT EXISTS (SELECT 1 FROM goal_step s WHERE s.event=m.id)`
+          LEFT JOIN effect x ON x.id=i.id LEFT JOIN outbox o ON o.event=m.id WHERE m.box=1 AND NOT EXISTS (SELECT 1 FROM goal_step s WHERE s.event=m.id)${memory ? " AND NOT EXISTS(SELECT 1 FROM memory_change WHERE event=m.id)" : ""}`
           : "SELECT seq,id,input,state,error,answer FROM messages WHERE box=1 AND NOT EXISTS (SELECT 1 FROM goal_step s WHERE s.event=messages.id)";
         const finals = db
           .prepare(
@@ -265,6 +287,7 @@ function connect(config: Config, initialize?: boolean) {
           id === undefined
             ? db.prepare(`${select} ORDER BY ${objects ? "m.seq" : "seq"}`).all()
             : db.prepare(`${select} AND ${objects ? "m.id" : "id"}=?`).all(id);
+        memory?.tick();
         return [...ordinary, ...finals]
           .sort((a, b) => Number(a.seq) - Number(b.seq))
           .map(({ seq: _seq, ...message }) => message);

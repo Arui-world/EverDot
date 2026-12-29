@@ -17,9 +17,16 @@ function main() {
   if (
     !dir ||
     !isAbsolute(dir) ||
-    !["private", "readonly", "reconcile", "browser-init", "browser", "browser-reconcile"].includes(
-      mode,
-    )
+    ![
+      "private",
+      "readonly",
+      "memory-init",
+      "memory",
+      "reconcile",
+      "browser-init",
+      "browser",
+      "browser-reconcile",
+    ].includes(mode)
   )
     throw Error("invalid mode");
   const keys = mode !== "readonly" ? JSON.parse(process.env.EVERDOT_KEYS ?? "") : undefined;
@@ -43,7 +50,7 @@ function main() {
     return;
   }
   const auditor =
-    (mode === "private" || mode === "browser") && process.env.EVERDOT_AUDITOR
+    (mode === "private" || mode === "browser" || mode === "memory") && process.env.EVERDOT_AUDITOR
       ? JSON.parse(process.env.EVERDOT_AUDITOR)
       : undefined;
   const port = Number(portText);
@@ -60,8 +67,12 @@ function main() {
   const { control, app } = createApi(
     { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys, auditor },
     () => loop.wake(),
-    mode === "browser" ? "open" : undefined,
+    mode === "browser" ? "open" : mode === "memory" || mode === "memory-init" ? mode : undefined,
   );
+  if (mode === "memory-init") {
+    control.db.close();
+    return;
+  }
   const loop = startWorker(control, execute);
   const server = serve(
     { fetch: app.fetch, hostname: "127.0.0.1", port, overrideGlobalObjects: false },

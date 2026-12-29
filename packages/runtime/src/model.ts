@@ -16,6 +16,7 @@ export type Execution = {
   keepPreview?: () => boolean;
   browserInput?: (projection: string) => void;
   // Offline evaluation only. Capture admitted inputs without persisting content.
+  memoryInput?: (block: string) => void;
   goalInputDigests?: string[];
 };
 

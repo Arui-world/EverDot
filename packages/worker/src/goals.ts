@@ -103,6 +103,11 @@ export function command(store: Store, body: GoalSpec | Action, target?: string, 
     const auth = currentAuthority(db);
     const kind = "action" in body ? body.action : "create";
     if (!("action" in body)) {
+      if (
+        (body.result === "memory" && !store.memory) ||
+        (store.memory && body.result === "private_text")
+      )
+        return { status: 400 };
       const browser =
         db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode === browserPolicy;
       if (body.result === "browser_read" || body.result === "browser_register") {

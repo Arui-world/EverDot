@@ -1,5 +1,6 @@
 // Served as one self-contained function. No server state is interpolated.
 type Step = {
+  event?: string;
   ordinal: number;
   approval?: string;
   decision?: string;
@@ -104,6 +105,7 @@ export function client() {
     el("error").hidden = !message;
   }
   function disconnect() {
+    clearNotes();
     epoch++;
     token = "";
     browser = false;
@@ -172,6 +174,156 @@ export function client() {
     };
     return b;
   }
+  let panel = 0;
+  function clearNotes() {
+    panel++;
+    el("notes").replaceChildren();
+    el("notes").hidden = true;
+  }
+  el("clearMemory").onclick = clearNotes;
+  for (const domain of ["workspace", "personal"]) {
+    el(domain).onclick = () => openNotes(domain).catch(() => error("无法读取记忆。"));
+  }
+  async function openNotes(domain: string) {
+    clearNotes();
+    const stamp = panel,
+      base = `/memory/${domain}`,
+      personal = domain === "personal";
+    const data = await api(`${base}/changes`);
+    if (panel !== stamp) return;
+    const box = el("notes");
+    box.hidden = false;
+    add(box, "h2", personal ? "个人记忆" : "工作区记忆");
+    const query = add(box, "input", "") as HTMLInputElement;
+    query.placeholder = "检索笔记";
+    const result = document.createElement("section");
+    const display = (obj: unknown) => {
+      result.replaceChildren();
+      add(result, "pre", JSON.stringify(obj, null, 2));
+    };
+    const browse = async (layer: string) => {
+      const rows = await api(`${base}/search`, { query: query.value, layer });
+      result.replaceChildren();
+      if (!rows.length) add(result, "p", "无匹配记录");
+      for (const r of rows) {
+        add(result, "pre", r.text);
+        if (layer === "notes") button(result, "查看版本与授权", () => show(r.id));
+        else add(result, "small", `来源 ${r.id}`);
+      }
+    };
+    button(box, "搜索", () => browse("notes"));
+    if (!personal) button(box, "搜索聊天与跟进", () => browse("history"));
+    const topic = add(box, "input", "") as HTMLInputElement;
+    topic.placeholder = "主题";
+    const body = add(box, "textarea", "") as HTMLTextAreaElement;
+    body.placeholder = "要记住的合成资料";
+    const category = add(box, "select", "") as HTMLSelectElement;
+    for (const [key, name] of Object.entries({
+      fact: "事实",
+      decision: "决策",
+      experience: "经验",
+      followup: "待跟进",
+    }))
+      category.add(new Option(name, key));
+    const source = add(box, "input", "") as HTMLInputElement;
+    source.placeholder = "来源事件 ID，留空表示本人提供";
+    source.hidden = personal;
+    const reason = add(box, "input", "") as HTMLInputElement;
+    reason.placeholder = "操作原因";
+    const key = () => crypto.randomUUID();
+    const change = async (action: string, extra: object, id?: string, expectedRevision = 0) => {
+      await api(`${base}/changes`, {
+        action,
+        key: key(),
+        reason: reason.value || "属主操作",
+        id,
+        expectedRevision,
+        ...extra,
+      });
+      if (panel === stamp) await openNotes(domain);
+    };
+    const fields = () => ({
+      topic: topic.value,
+      text: body.value,
+      category: category.value,
+      observed: Date.now(),
+      source: personal ? "owner" : source.value || "owner",
+    });
+    button(box, "提交新笔记", () => change("create", fields()), "primary");
+    button(box, "刷新审批与交付", () => openNotes(domain));
+    box.append(result);
+    async function show(id: string) {
+      const note = await api(`${base}/notes/${id}`);
+      display(note);
+      if (note.shared) return;
+      const act = (action: string, args = {}) => change(action, args, id, note.revision);
+      button(result, "查看同主题", async () => display(await api(`${base}/topics/${id}`)));
+      button(result, "将上方表单作为修订提交", () => act("revise", fields()));
+      button(
+        result,
+        "遗忘",
+        async () => {
+          if (confirm("立即停止使用。拒绝或超时仍保持禁用，批准后不可恢复。")) await act("forget");
+        },
+        "danger",
+      );
+      if (personal) {
+        for (const purpose of ["display", "inject", "both"])
+          button(
+            result,
+            "授权 24 小时 · " +
+              ({ display: "展示", inject: "跟进", both: "展示及跟进" } as Record<string, string>)[
+                purpose
+              ],
+            () => act("grant", { purpose, expires: Date.now() + 86400000 }),
+          );
+        for (const g of note.grants)
+          button(result, `撤销 ${g.id}`, async () => {
+            await api(`${base}/grants/${g.id}/revoke`, { key: key(), expectedRevision: 1 });
+            await show(id);
+          });
+      } else if (note.status === "active") {
+        button(result, "降级并保留普通检索", () =>
+          act("demote", { rules: data.rules, retain: true }),
+        );
+        button(result, "纠错撤回", () => act("withdraw", { rules: data.rules }));
+      } else
+        button(result, "已核验，晋升 7 天", () =>
+          act("promote", {
+            rules: data.rules,
+            verified: true,
+            text: body.value || note.text,
+            expires: Date.now() + 7 * 86400000,
+          }),
+        );
+    }
+    for (const item of data.items) {
+      const section = add(box, "section", "");
+      add(section, "small", `${item.note} · ${item.decision ?? item.state}`);
+      button(section, "查看笔记", () => show(item.note));
+      button(section, "交付状态", async () => display(await api(`${base}/changes/${item.event}`)));
+      if (item.approval)
+        button(section, "核对审批", async () => {
+          const path = `${base}/approvals/${item.approval}`;
+          const card = await api(path);
+          display(card);
+          const decide = async (action: string) => {
+            await api(`${path}/decisions`, {
+              action,
+              key: key(),
+              revision: card.revision,
+              digest: card.digest,
+            });
+            if (panel === stamp) await openNotes(domain);
+          };
+          if (card.state === "pending") {
+            if (card.details) button(result, "批准此变更", () => decide("approve"), "primary");
+            button(result, "拒绝", () => decide("deny"));
+          }
+          if (card.state === "approved") button(result, "撤回批准", () => decide("revoke"));
+        });
+    }
+  }
   async function detail(g: Goal, view: number) {
     const box = document.createElement("div");
     add(box, "em", badge(g), pending(g) ? "attention" : "");
@@ -203,9 +355,11 @@ export function client() {
           ? "合成活动报名"
           : g.result === "browser_read"
             ? "合成活动查询"
-            : g.result === "record"
-              ? "跟进记录"
-              : "跟进记录与私有文本"),
+            : g.result === "memory"
+              ? "记忆跟进"
+              : g.result === "record"
+                ? "跟进记录"
+                : "跟进记录与私有文本"),
     );
     if (g.due != null)
       add(box, "p", `${g.state === "paused" ? "暂停前计划" : "下次跟进"} ${when(g.due)}`);
@@ -342,6 +496,18 @@ export function client() {
       add(item, "p", `计划 ${when(s.due)} · 已领取 ${s.claims} 次`);
       if (s.digest) {
         if (!browser) add(item, "pre", s.record);
+        if (g.result === "memory" && s.event)
+          button(
+            item,
+            "本期记忆使用记录",
+            async () => {
+              const data = await api(`/memory/uses/${s.event}`);
+              el("proofText").textContent = JSON.stringify(data, null, 2);
+              modal("proof").showModal();
+            },
+            "",
+            false,
+          );
         for (const o of g.objects ?? []) {
           if (o.period !== s.ordinal) continue;
           button(
@@ -409,7 +575,14 @@ export function client() {
       el("browserForm").hidden = !browser;
       el("countLabel").hidden = browser;
       el("between").hidden = browser;
-      el("mode").textContent = browser ? "合成活动实例" : data.private ? "隔离实例" : "只读实例";
+      el("memory").hidden = el("recallLabel").hidden = !data.memory;
+      el("mode").textContent = data.memory
+        ? "记忆实例"
+        : browser
+          ? "合成活动实例"
+          : data.private
+            ? "隔离实例"
+            : "只读实例";
       el("private").hidden = !data.private;
       if (goals.some((g) => g.restricted && g.id === selected)) {
         modal("proof").close();
@@ -538,7 +711,7 @@ export function client() {
           objective: input("objective").value,
           count,
           maxRuns: Number(input("runs").value),
-          result: save ? "private_text" : "record",
+          result: save ? "private_text" : input("recall").checked ? "memory" : "record",
           ...(input("due").value ? { firstDueAt: new Date(input("due").value).getTime() } : {}),
           ...(count > 1
             ? {

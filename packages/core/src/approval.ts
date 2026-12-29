@@ -1,3 +1,4 @@
+import { memoryPolicy, memoryTool } from "./memory.js";
 import { browserPolicy } from "./browser.js";
 export const browserTool = "activity";
 export const toolName = "save_private_text";
@@ -73,9 +74,9 @@ export function singleCall(
     throw Error("invalid_round");
   return originalText(args);
 }
-export function snapshot(i: Intent, text: string, browser = false) {
+export function snapshot(i: Intent, text: string, browser = false, memory = false) {
   return JSON.stringify([
-    browser ? browserPolicy : policy,
+    memory ? memoryPolicy : browser ? browserPolicy : policy,
     i.id,
     i.effectKey,
     i.session,
@@ -88,12 +89,12 @@ export function snapshot(i: Intent, text: string, browser = false) {
     i.dot,
     i.chat,
     i.authority,
-    browser ? browserTool : toolName,
+    memory ? memoryTool : browser ? browserTool : toolName,
     1,
     browser ? "L2" : "L1",
-    browser ? "activity" : "private",
+    memory ? "memory" : browser ? "activity" : "private",
     i.target,
-    browser ? "register" : "create",
+    memory ? "change" : browser ? "register" : "create",
     text,
     bytes(text),
     i.created,

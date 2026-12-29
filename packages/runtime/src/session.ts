@@ -1,3 +1,4 @@
+import { memoryTool } from "../../core/src/memory.js";
 import {
   openGoalStorage,
   stepPath,
@@ -186,6 +187,7 @@ async function access(
         settings: {
           // A sealed Goal is reopened only after recoverRequests has classified every
           // request. The local provider replays settled receipts without a second call.
+          ...(store.memory ? { compaction: { enabled: false } } : {}),
           retry: { enabled: !!p || (!options?.qwen && !gate), maxRetries: 1, baseDelayMs: 10 },
         },
         onReport: () => diagnostic(store, job.id, "session_report"),
@@ -216,7 +218,8 @@ async function access(
         agent.model.modelId !== model.modelId ||
         (gate
           ? agent.tools.length !== 1 ||
-            agent.tools[0]?.name !== (browser ? browserTool : toolName) ||
+            agent.tools[0]?.name !==
+              (store.memory ? memoryTool : browser ? browserTool : toolName) ||
             agent.extensions.length !== 1
           : agent.tools.length) ||
         agent.deferred.length ||
