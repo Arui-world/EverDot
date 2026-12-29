@@ -23,7 +23,7 @@ DOCKER_BUILDKIT=0 docker build --pull=false -t everdot-p4-browser:1 packages/bro
 docker image inspect everdot-p4-browser:1 --format '{{.Id}}'
 ```
 
-[实验镜像](../specs/p4-browser/lab/Dockerfile)固定 Python 基础摘要、Chromium 版本和 Python 依赖哈希。[执行镜像](../packages/browser/python/Dockerfile)只增加受限服务。当前执行器固定镜像 ID `sha256:894c3375aeb9bb25aeae321e11cc2d1b35795cb4d94a4d2787e441aaa8c2a307`。本地没有该 ID 时不会拉取标签替代。Debian 仓库、构建时间和间接依赖都可能影响重建。迁移可使用从已验环境导出的相同镜像，导入后复核 ID。新构建 ID 不一致时先核对基础层、依赖、服务源码和沙箱实验，再经审查更新[执行器固定值](../packages/computer/src/docker.ts)。未确认前保留停写。当前未发布镜像，也未证明跨机器逐字节重建。
+[实验镜像](../specs/p4-browser/lab/Dockerfile)固定 Python 基础摘要、Chromium 版本和 Python 依赖哈希。[执行镜像](../packages/browser/python/Dockerfile)只增加受限服务。当前执行器固定镜像 ID `sha256:c2994442fe52f3d85fbb817159249df841c96081745c6d747409e33bb62199e7`。本地没有该 ID 时不会拉取标签替代。Debian 仓库、构建时间和间接依赖都可能影响重建。迁移可使用从已验环境导出的相同镜像，导入后复核 ID。新构建 ID 不一致时先核对基础层、依赖、服务源码和沙箱实验，再经审查更新[执行器固定值](../packages/computer/src/docker.ts)。未确认前保留停写。当前未发布镜像，也未证明跨机器逐字节重建。
 
 ## 首次启动与重启
 
@@ -48,6 +48,8 @@ node dist/apps/server/src/main.js
 打开 [本机工作台](http://127.0.0.1:3090)，用本次令牌连接，核对顶部的“合成活动实例”。选择“新建委托”，填写合成目标和活动。勾选第二期报名时选择别名、时段与间隔，执行次数上限需至少覆盖两期。可在首期结束后重启服务，待批期间关闭客户端。
 
 审批时核对 Dot、活动、实际对象、时段、表单和条件版本、请求正文及截止时间。批准有效期至多十分钟，暂停不延长。条件变化后重新委托。只读查询无需审批。交付后展开每期查看标题截图和活动说明，不执行附件。单机保存的说明和截图不计为远程存储验收。
+
+正常运行时，工作台等待批准期间保留本次预览，报名末期共派发 9 次。若有其他委托就绪、用户暂停或服务退出，原预览会释放。重领原任务时重新核对批准和页面，重走前四步，每步都计入 24 次上限。原说明和截图不重复下载或采集。已经领取提交许可的任务只按原键查证。
 
 ## 接口与查证
 

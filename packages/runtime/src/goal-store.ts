@@ -252,6 +252,12 @@ export function verifyOriginal(base: string, session: string, row: Record<string
         )
         .all();
       if (tools.length !== row.browserCalls.length) throw Error("wrong tool count");
+      const results = db
+        .prepare(
+          "SELECT id FROM entries WHERE conversation_id=? AND json_extract(record,'$.kind')='pi.tool-result' ORDER BY id",
+        )
+        .all(root);
+      if (results.length !== tools.length) throw Error("wrong result count");
       let prior = saved.entry;
       for (const [index, tool] of tools.entries()) {
         const expected = row.browserCalls[index],
@@ -283,7 +289,33 @@ export function verifyOriginal(base: string, session: string, row: Record<string
           JSON.stringify(block.arguments) !== JSON.stringify({ text: expected.text })
         )
           throw Error("wrong tool source");
-        prior = call.assistant;
+        const outcome = data.state?.outcome;
+        const resultId = outcome?.result?.entryId;
+        if (
+          data.conversationId !== root ||
+          data.kind !== "pi.tool" ||
+          data.state?.status !== "terminal" ||
+          outcome?.status !== "completed" ||
+          outcome.result?.kind !== "model" ||
+          resultId !== results[index]?.id ||
+          resultId <= call.assistant ||
+          resultId >= saved.answer
+        )
+          throw Error("wrong tool outcome");
+        const result = entry(resultId);
+        const message = result.model[0];
+        if (
+          result.byTaskId !== tool.id ||
+          message.role !== "toolResult" ||
+          message.toolCallId !== expected.id ||
+          message.toolName !== "activity" ||
+          message.isError !== false ||
+          message.content?.length !== 1 ||
+          message.content[0].type !== "text" ||
+          message.content[0].text !== "confirmed"
+        )
+          throw Error("wrong tool result");
+        prior = resultId;
       }
     }
   } finally {

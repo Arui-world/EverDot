@@ -233,7 +233,14 @@ export function gateway(
             (t) => t.record.kind === "pi.tool" && t.state.kind === "sleeping",
           )?.record;
       if (task?.state.status !== "sleeping") continue;
-      if (hold() || (i?.state === "pending" && Date.now() < i.expires)) return null;
+      if (hold()) return null;
+      if (i?.state === "pending" && Date.now() < i.expires) {
+        // Keep the preview only within this same live writer. Relinquishing
+        // the claim always destroys it and recovery pays for a fresh replay.
+        if (!browser?.hasPreview() || !options.keepPreview?.()) return null;
+        await delay(100, null);
+        continue;
+      }
       const resume = task.state.signals?.find((s) => s.signal === resumeGoal.name)?.key;
       if (resume && job.goal) {
         if (

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { normalizeContext, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
   fauxAssistantMessage,
   fauxToolCall,
@@ -74,6 +75,31 @@ export async function browserRunner(
     const current = site.conditions(spec.activityId);
     const definition = JSON.stringify(current),
       conditions = hash(definition);
+    function requireUnclaimed() {
+      requireFact(
+        !book.byEvent(event)?.claimed &&
+          !db
+            .prepare("SELECT 1 FROM browser_claim b JOIN intent i ON b.id=i.id WHERE i.event=?")
+            .get(event),
+      );
+      requireFact(
+        !db
+          .prepare(`SELECT 1 FROM browser_attempt t JOIN browser_action a ON t.action=a.id
+          LEFT JOIN browser_dispatch d ON d.attempt=t.id WHERE t.event=? AND a.name='submit'
+          AND (d.attempt IS NULL OR d.consumed IS NOT NULL)`)
+          .get(event),
+      );
+    }
+    function discardUnclaimed() {
+      check();
+      requireUnclaimed();
+      db.prepare(`UPDATE browser_dispatch SET state='discarded' WHERE state='open'
+          AND attempt IN (SELECT id FROM browser_attempt WHERE event=?)`).run(event);
+    }
+    function stopChanged() {
+      discardUnclaimed();
+      stopGoal(db, period.id, "conditions_changed", Date.now());
+    }
     const identity = write(() => {
       check();
       db.prepare("INSERT OR IGNORE INTO browser_period VALUES(?,?)").run(event, definition);
@@ -88,24 +114,14 @@ export async function browserRunner(
         !card?.claimed &&
         (original?.definition !== definition || old?.definition !== definition)
       ) {
-        stopGoal(db, period.id, "conditions_changed", Date.now());
+        stopChanged();
         return null;
       }
       const id = db.prepare("SELECT authority,dot FROM goal WHERE id=?").get(period.id);
       requireFact(id);
       book.audit(event, job.run, "worker", "previous_endpoints_removed");
       if (!card?.claimed) {
-        requireFact(
-          !db
-            .prepare("SELECT 1 FROM browser_claim b JOIN intent i ON b.id=i.id WHERE i.event=?")
-            .get(event),
-        );
-        requireFact(
-          !db
-            .prepare(`SELECT 1 FROM browser_attempt t JOIN browser_action a ON t.action=a.id
-       JOIN browser_dispatch d ON d.attempt=t.id WHERE t.event=? AND a.name='submit' AND d.consumed IS NOT NULL`)
-            .get(event),
-        );
+        requireUnclaimed();
         db.prepare(`UPDATE browser_dispatch SET state='discarded' WHERE attempt IN(
        SELECT t.id FROM browser_attempt t JOIN browser_action a ON a.id=t.action LEFT JOIN browser_object o ON o.attempt=t.id
        WHERE t.event=? AND (a.ordinal>6 OR (browser_dispatch.state='open' AND o.source IS NULL)))`).run(
@@ -200,7 +216,10 @@ export async function browserRunner(
     }
     function verifyPreview() {
       check();
-      requireFact(hash(JSON.stringify(site.conditions(spec.activityId))) === conditions);
+      if (hash(JSON.stringify(site.conditions(spec.activityId))) !== conditions) {
+        write(stopChanged);
+        throw Error("conditions changed");
+      }
       const objects = db
         .prepare(`SELECT o.source FROM browser_object o JOIN browser_attempt t ON o.attempt=t.id
       JOIN browser_dispatch d ON d.attempt=t.id WHERE t.event=? AND d.state='selected' ORDER BY t.seq`)
@@ -277,6 +296,11 @@ export async function browserRunner(
                 pageId,
                 conditions,
               );
+            const expires = Math.min(
+              a.expires,
+              period.deadline,
+              book.byEvent(event)?.expires ?? Infinity,
+            );
             db.prepare("INSERT INTO browser_attempt VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(
               a.id,
               key,
@@ -289,7 +313,7 @@ export async function browserRunner(
               writer.generation,
               a.execution,
               a.context,
-              Math.min(a.expires, period.deadline, book.byEvent(event)?.expires ?? Infinity),
+              expires,
             );
             db.prepare(
               "INSERT INTO browser_dispatch(attempt,expected,effectKey) VALUES(?,?,?)",
@@ -299,13 +323,43 @@ export async function browserRunner(
               step === "submit" ? (book.byEvent(event)?.effectKey ?? null) : null,
             );
             book.audit(event, job.run, "runtime", `dispatch:${step}`);
-            return true;
+            return { generation: period.generation, expires };
           });
           requireFact(allowed);
           if (step === "capture" || step === "download") {
             origin = { ...original, attempt: a.id, page: pageId, conditions, type: step };
             reserved = vault.reserve(origin, active);
           }
+          return allowed;
+        },
+        admit(a, send) {
+          write(() => {
+            active();
+            requireFact(
+              db
+                .prepare(`SELECT 1 FROM browser_attempt t JOIN browser_dispatch d ON d.attempt=t.id
+              WHERE t.id=? AND t.event=? AND t.action=? AND t.execution=? AND t.context=? AND t.run=?
+              AND t.writer=? AND t.epoch=? AND t.generation=? AND t.authority=? AND t.expires>?
+              AND d.state='open' AND d.held IS NULL AND d.consumed IS NULL
+              AND NOT EXISTS (SELECT 1 FROM audit WHERE event=t.event AND kind='admitted:'||t.id)`)
+                .get(
+                  a.id,
+                  event,
+                  key,
+                  a.execution,
+                  a.context,
+                  job.run,
+                  writer.generation,
+                  job.epoch,
+                  period.generation,
+                  base.authority,
+                  Date.now(),
+                ),
+            );
+            book.audit(event, job.run, "runtime", `admitted:${a.id}`);
+            // Synchronous handoff only. Never wait for the browser under this lock.
+            send();
+          });
         },
         held(a, h) {
           write(() => {
@@ -369,7 +423,17 @@ export async function browserRunner(
           return permit;
         },
       };
-      const result = await ctx.perform(step, gate);
+      const result = await ctx.perform(step, gate).catch(async (error) => {
+        if (
+          !book.byEvent(event)?.claimed &&
+          live(db, job) &&
+          hash(JSON.stringify(site.conditions(spec.activityId))) !== conditions
+        ) {
+          await ctx?.close();
+          write(stopChanged);
+        }
+        throw error;
+      });
       if (step !== "submit") {
         const receipt = JSON.stringify([result.url, result.dom]);
         if (replay) requireFact(successes()[index]?.receipt === receipt);
@@ -413,11 +477,18 @@ export async function browserRunner(
           return "confirmed";
         }
         verifyPreview();
-        write(() => book.ready(job, freeze(source), check));
-        options.checkpoint?.("approved");
       }
       requireFact(count() === index);
       try {
+        if (index === 6) {
+          write(() => {
+            book.ready(job, freeze(source), check);
+            // Keeping the preview skips the normal claimGoal transition.
+            db.prepare(`UPDATE goal SET state='running',revision=revision+1,changed=?
+              WHERE id=? AND state='waiting_approval'`).run(Date.now(), period.id);
+          });
+          options.checkpoint?.("approved");
+        }
         while (cursor < Math.min(index, 4)) await dispatch(cursor, source, true);
         if (cursor === 4 && index > 4) {
           requireFact(ctx);
@@ -426,8 +497,18 @@ export async function browserRunner(
         }
         while (cursor < (index === 6 ? 9 : index + 1)) await dispatch(cursor, source);
       } catch (error) {
-        // A lost browser reply cannot decide whether the irrevocable POST succeeded.
-        if (index !== 6 || book.byEvent(event)?.status !== "inflight") throw error;
+        if (index !== 6) throw error;
+        const card = book.byEvent(event);
+        // Expiry alone cannot prove the POST was never released. Isolate the
+        // endpoint, then verify and retire the original permit atomically.
+        if (card?.status === "ready" && Date.now() >= card.expires) {
+          await ctx?.close();
+          write(() => {
+            discardUnclaimed();
+            book.expireReady(job, freeze(source), check);
+          });
+        }
+        if (card?.status !== "inflight") throw error;
       } finally {
         if (book.byEvent(event)?.status === "inflight") {
           options.checkpoint?.("before_lookup");
@@ -437,39 +518,64 @@ export async function browserRunner(
       if (index === 6) certifySubmit();
       return "confirmed";
     }
+    function project({ messages }: TranscriptContext) {
+      check();
+      const user = messages.filter((m) => m.role === "user");
+      const first = user[0]?.content;
+      const input =
+        typeof first === "string"
+          ? first
+          : first?.length === 1 && first[0]?.type === "text"
+            ? first[0].text
+            : null;
+      const index = messages.filter((m) => m.role === "toolResult").length;
+      requireFact(
+        user.length === 1 &&
+          input === job.input &&
+          index <= calls.length &&
+          messages
+            .filter((m) => m.role === "toolResult")
+            .every(
+              (m, n) =>
+                m.toolCallId === calls[n]?.id &&
+                m.toolName === browserTool &&
+                m.isError === false &&
+                m.content.length === 1 &&
+                m.content[0]?.type === "text" &&
+                m.content[0].text === "confirmed",
+            ),
+      );
+      requireFact(count() === (index === 7 ? 9 : index));
+      return normalizeContext({
+        messages: [
+          {
+            role: "user",
+            content: modelInput(spec, c, index, period.ordinal),
+            timestamp: 0,
+          },
+        ],
+      });
+    }
     const model =
       (seal: () => void): FauxResponseFactory =>
       ({ messages }) => {
         try {
           check();
-          const user = messages.filter((m) => m.role === "user");
-          const first = user[0]?.content;
-          const input =
-            typeof first === "string"
-              ? first
-              : first?.length === 1 && first[0]?.type === "text"
-                ? first[0].text
-                : null;
-          const index = messages.filter((m) => m.role === "toolResult").length;
+          const selected = count();
+          const index = selected === 9 ? 7 : selected;
+          const message = messages[0];
           requireFact(
-            user.length === 1 &&
-              input === job.input &&
+            messages.length === 1 &&
+              message?.role === "user" &&
+              typeof message.content === "string" &&
               index <= calls.length &&
-              messages
-                .filter((m) => m.role === "toolResult")
-                .every(
-                  (m, n) =>
-                    m.toolCallId === calls[n]?.id &&
-                    !m.isError &&
-                    m.content.length === 1 &&
-                    m.content[0]?.type === "text" &&
-                    m.content[0].text === "confirmed",
-                ),
+              message.content === modelInput(spec, c, index, period.ordinal),
           );
-          requireFact(count() === (index === 7 ? 9 : index));
+          const input = message.content;
+          options.browserInput?.(input);
           const call = calls[index],
             expected = call?.text ?? JSON.stringify(["verified", event, period.ordinal]);
-          const digest = hash(modelInput(spec, c, index, period.ordinal));
+          const digest = hash(input);
           const result = localRequest(
             store,
             job,
@@ -493,12 +599,23 @@ export async function browserRunner(
       };
     return {
       close,
+      hasPreview: () => !!ctx && cursor === 6 && live(db, job),
       read: (s: Source) => validate(s) < 6,
       freeze: (source: Source) => {
         if (!book.byEvent(event)?.claimed) verifyPreview();
         return freeze(source);
       },
       invoke,
+      project(context: TranscriptContext, seal: () => void) {
+        try {
+          return project(context);
+        } catch (error) {
+          // An interrupted generation must remain resumable even when the
+          // owner changes before the local provider sees its input.
+          seal();
+          throw error;
+        }
+      },
       model,
     };
   } catch (e) {

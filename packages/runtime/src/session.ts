@@ -148,7 +148,19 @@ async function access(
       models.setProvider(qwenProvider(audit, job, writer.check, options.qwen));
     } else {
       const faux = fauxProvider();
-      models.setProvider(faux.provider);
+      const provider = faux.provider;
+      const runner = browser;
+      models.setProvider(
+        runner
+          ? {
+              ...provider,
+              stream: (model, context, options) =>
+                provider.stream(model, runner.project(context, seal), options),
+              streamSimple: (model, context, options) =>
+                provider.streamSimple(model, runner.project(context, seal), options),
+            }
+          : provider,
+      );
       if (options) {
         if (browser) faux.setResponses(Array(13).fill(browser.model(seal)));
         else if (p) faux.setResponses(Array(3).fill(goalModel(store, job, writer, options, seal)));

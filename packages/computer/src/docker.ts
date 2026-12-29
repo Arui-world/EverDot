@@ -10,7 +10,7 @@ const prefix =
   process.platform === "win32" ? ["--distribution", "Ubuntu-26.04", "--exec", "docker"] : [];
 const file = "artifacts/p4/browser-seccomp.json";
 const profile = "d9d6f3e4900862a88cef3f1621cae3159b3f0657b028bff96016df7d67139f42";
-const template = "sha256:894c3375aeb9bb25aeae321e11cc2d1b35795cb4d94a4d2787e441aaa8c2a307";
+const template = "sha256:c2994442fe52f3d85fbb817159249df841c96081745c6d747409e33bb62199e7";
 const run = promisify(execFile);
 async function docker(...args: string[]) {
   const result = await run(cli, [...prefix, ...args], {

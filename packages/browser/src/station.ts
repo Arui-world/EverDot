@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { lstatSync } from "node:fs";
 import type { BrowserGoal } from "../../core/src/browser.js";
 import { browserSite } from "../../core/src/browser.js";
+import { objectLimit } from "../../core/src/browser-manifest.js";
 import { hash } from "../../evidence/src/vault.js";
 import { render } from "./template.js";
 
@@ -319,10 +320,11 @@ export function station(file: string) {
           },
           (res) => {
             const chunks: Buffer[] = [];
+            const limit = path.endsWith("/notes") ? objectLimit.download : 131072;
             let n = 0;
             res.on("data", (data: Buffer) => {
               n += data.length;
-              if (n > 131072) res.destroy(Error("oversize"));
+              if (n > limit) res.destroy(Error("oversize"));
               else chunks.push(data);
             });
             res.on("error", reject);

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import importlib.metadata
 
 # Keep SDK logs, exception text and raw webpage content out of the protocol.
@@ -161,21 +162,36 @@ async def serve(session):
     sandbox()
     send(["ready",sid,frame])
     done=set()
+    owner=None
     activity=None
     initial=None
     while True:
         line=read()
         if line==["stop"]:
             return
-        cmd,step,item,arg=line
-        check(item in ("garden","museum") and cmd not in done and len(done)<24)
+        kind,cmd,execution,generation,expires=line
+        check(kind=="prepare" and cmd not in done and len(done)<24)
+        check(type(generation) is int and type(expires) is int)
+        if owner is None:
+            owner=(execution,generation)
+        check(owner==(execution,generation))
+        def before_deadline():
+            check(time.time_ns() // 1_000_000 < expires)
+        before_deadline()
         done.add(cmd)
+        send(["ready",*line[1:]])
+        command=read()
+        check(len(command)==8 and command[:5]==["execute",*line[1:]])
+        before_deadline()
+        step,item,arg=command[5:]
+        check(item in ("garden","museum"))
         check(activity is None or activity==item)
         activity=item
         check(requests.empty() and not navigations and len(await session.get_pages())==1)
         base=ORIGIN+"/"+item
         if initial:
             check(await document()==initial)
+        before_deadline()
         value=""
         if step=="list":
             await navigate(cmd,page.goto(base+"/list"),base+"/list",None)
@@ -205,11 +221,15 @@ async def serve(session):
             check(len(value)<=2796204)
         elif step in ("alias","slot"):
             check(arg in (("guest","visitor") if step=="alias" else ("am","pm")))
-            await (await element(f"input[name={step}]")).fill(arg)
+            field=await element(f"input[name={step}]")
+            before_deadline()
+            await field.fill(arg)
             value=await fields()
         elif step=="submit":
             check(await fields()==arg)
-            await navigate(cmd,(await element("#join")).click(),ORIGIN+"/join/"+item,"formSubmissionPost")
+            button=await element("#join")
+            before_deadline()
+            await navigate(cmd,button.click(),ORIGIN+"/join/"+item,"formSubmissionPost")
         else:
             raise ValueError()
         observed=await document()

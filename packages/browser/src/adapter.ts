@@ -16,7 +16,8 @@ export type Attempt = {
 };
 export type Held = { network: string; request: string; digest: string };
 export type Gate = {
-  begin(a: Attempt): void;
+  begin(a: Attempt): { generation: number; expires: number };
+  admit(a: Attempt, send: () => void): void;
   held(a: Attempt, h: Held): void;
   consume(a: Attempt, h: Held): Permit | undefined;
 };
@@ -102,8 +103,19 @@ export async function preview(
       const arg =
         step === "alias" ? alias : step === "slot" ? slot : step === "submit" ? fields : null;
       active();
-      gate.begin(a);
-      driver.send([id, step, spec.activityId, arg]);
+      const { generation, expires } = gate.begin(a);
+      verify(Number.isSafeInteger(expires) && expires <= a.expires && Date.now() < expires);
+      // No action or arguments on the wire until the endpoint is ready and
+      // the host has ordered admission against stop under the control lock.
+      const ticket = [id, driver.execution, generation, expires];
+      driver.send(["prepare", ...ticket]);
+      const ready = await driver.receive();
+      verify(JSON.stringify(ready) === JSON.stringify(["ready", ...ticket]));
+      active();
+      gate.admit(a, () => {
+        verify(Date.now() < expires && performance.now() - start < 15000);
+        driver.send(["execute", ...ticket, step, spec.activityId, arg]);
+      });
       if (path && request) {
         const msg = await driver.receive();
         verify(
@@ -144,6 +156,7 @@ export async function preview(
         const bytes = await peer.exchange(path, permit);
         if (step !== "submit") {
           active();
+          if (step === "download") checkedBytes([bytes], page.download);
           verify(
             bytes.equals(
               Buffer.from(

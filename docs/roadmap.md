@@ -1,6 +1,6 @@
 # EverDot 分阶段开发路线图
 
-> 用户于 2026-12-25 验收 P0，于 2026-12-27 验收 [P1](../specs/p1-private-chat/report.md) 和 [P2](../specs/p2-approval/report.md#验收与交接)，于 2026-12-28 确认 [P3](../specs/p3-goals/report.md#验收与交接) 完成并启动 [P4 规格](../specs/p4-browser/tasks.md)。路线图以架构 v1.5、已接受的 ADR 和已确认规格为依据。
+> 用户于 2026-12-25 验收 P0，于 2026-12-27 验收 [P1](../specs/p1-private-chat/report.md) 和 [P2](../specs/p2-approval/report.md#验收与交接)，于 2026-12-28 确认 [P3](../specs/p3-goals/report.md#验收与交接) 完成，于 2026-12-29 验收 [P4](../specs/p4-browser/report.md#验收与交接)。路线图以架构 v1.5、已接受的 ADR 和已确认规格为依据。
 
 ## 1. 目标、现状与交付口径
 
@@ -170,7 +170,7 @@ memory：独立的 SQLite/FTS5 记忆域，有权限的检索和写入经既有�
 
 ### P4 · Browser Use、隔离执行与实用 MVP
 
-**待独立审查** · [本机演示](p4-local.md) · [证据与限制](../specs/p4-browser/report.md) · [任务与审查入口](../specs/p4-browser/tasks.md#风险与审查) · [需求与验收](../specs/p4-browser/requirements.md) · [设计](../specs/p4-browser/design.md)
+**已验收** · [本机演示](p4-local.md) · [验收记录与限制](../specs/p4-browser/report.md#验收与交接) · [任务与审查入口](../specs/p4-browser/tasks.md#风险与审查) · [需求与验收](../specs/p4-browser/requirements.md) · [设计](../specs/p4-browser/design.md)
 
 **目标**：让长期委托执行真实网页任务，通过同一网关记录每个动作并交付可信证据。
 
@@ -344,4 +344,4 @@ memory：独立的 SQLite/FTS5 记忆域，有权限的检索和写入经既有�
 3. 每阶段出口先跑 `node scripts/check.cjs` 与 `node --test tests/engineering.test.cjs`，应用存在后再跑已配置的静态/类型/构建和相关测试；影响模型行为另跑评测，记录测试命令、退出码、证据、未执行项及原因。
 4. 按当前阶段范围维护规格及受影响文档，提交/推送/部署和 Skill 规则变化必须有明确授权。阶段验收以用户确认记录为准。
 
-**P0–P3 已验收。** P4 从 [P3 交接](../specs/p3-goals/report.md#验收与交接)接续。[v0.2 规格已确认](../specs/p4-browser/tasks.md#风险与审查)，实施结果见[P4 交接](../specs/p4-browser/report.md#验收与交接)。真实模型调用需单独授权。
+**P0–P4 已验收。** [P4 验收](../specs/p4-browser/report.md#验收与交接)覆盖本机隔离浏览器和受控合成站点。真实模型调用需单独授权。

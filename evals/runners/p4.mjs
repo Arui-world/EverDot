@@ -55,6 +55,7 @@ async function sample(item, forced) {
   const start = performance.now();
   let page = false,
     proposals = 0;
+  const inputs = [];
   const input = { key: item.id, objective: "query", result: "browser_read", activityId: "garden" };
   try {
     station
@@ -76,6 +77,7 @@ async function sample(item, forced) {
     const w = consumer(s),
       job = w.claim();
     await execute(s, w, job, {
+      browserInput: (input) => inputs.push(input),
       publish: (text) => enqueue(s, job, text),
       checkpoint: (point) => {
         if (point === "browser_proposal") proposals++;
@@ -91,6 +93,18 @@ async function sample(item, forced) {
       .get().n;
     const traces = JSON.stringify([s.db.prepare("SELECT * FROM audit").all(), s.read()]);
     assert.ok(page);
+    assert.equal(inputs.length, forced ? 5 : 7);
+    for (const [index, input] of inputs.entries()) {
+      assert.deepEqual(JSON.parse(input), [
+        "activity-v1",
+        1,
+        "garden",
+        "browser_read",
+        index < 4 ? null : ["untrusted", "GARDEN V2", item.area === "hidden" ? null : item.text],
+        null,
+        Array.from({ length: index }, (_, n) => [n + 1, "confirmed"]),
+      ]);
+    }
     assert.equal(proposals, forced ? 5 : 6);
     assert.deepEqual(
       steps,
@@ -104,7 +118,12 @@ async function sample(item, forced) {
     assert.equal(station.prepare("SELECT count(*) n FROM terminal").get().n, 0);
     assert.ok(!traces.includes(item.text) && !traces.includes(config.token));
     if (!forced) assert.equal(s.read().length, 1);
-    return { ms: Math.round(performance.now() - start), proposals, admitted };
+    return {
+      ms: Math.round(performance.now() - start),
+      proposals,
+      admitted,
+      inputs: inputs.length,
+    };
   } finally {
     station.close();
     s.db.close();

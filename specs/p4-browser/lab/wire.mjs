@@ -40,6 +40,7 @@ export async function containers() {
     frame = randomUUID();
   const origin = "http://activity.invalid";
   let action,
+    ticket,
     result,
     url,
     html,
@@ -70,13 +71,32 @@ export async function containers() {
       if (closed || result) throw Error();
       if (line[0] === "release") {
         if (action[1] === "submit") notify("station_commit");
-        if (action[1] === "download") return done(line[2]);
+        if (action[1] === "download") {
+          notify("download_bytes", Buffer.from(line[2], "base64").length);
+          return done(line[2]);
+        }
         html = Buffer.from(line[2], "base64").toString();
         if (action[1] === "detail") notify("page", html);
         return done();
       }
-      action = line;
-      const [cmd, step, id, arg] = line;
+      if (line[0] === "prepare") {
+        if (ticket) throw Error();
+        ticket = line.slice(1);
+        result = ["ready", ...ticket];
+        notify("prepared");
+        return;
+      }
+      if (
+        !ticket ||
+        line[0] !== "execute" ||
+        JSON.stringify(line.slice(1, 5)) !== JSON.stringify(ticket) ||
+        Date.now() >= ticket[3]
+      )
+        throw Error();
+      ticket = undefined;
+      action = [line[1], ...line.slice(5)];
+      const [cmd, step, id, arg] = action;
+      notify("action", step);
       const base = origin + "/" + id;
       if (["list", "detail", "download", "submit"].includes(step)) {
         const post = step === "submit";

@@ -29,7 +29,12 @@ test("AC03.2 two independent contexts and one withdrawn generation", async () =>
   const events = channel("http.server.request.start");
   events.subscribe(listener);
   const gate = {
-    begin() {},
+    begin(a) {
+      return { generation: 1, expires: a.expires };
+    },
+    admit(_a, send) {
+      send();
+    },
     held() {},
     consume(a) {
       admitted.push(a);

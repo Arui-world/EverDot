@@ -332,7 +332,7 @@ export function ledger(
       return { card: i, reused: false as const, observed };
     });
   }
-  function ready(job: Claim, c: Source, check: () => void) {
+  function browserApproval(job: Claim, c: Source, check: () => void) {
     check();
     const now = clock(),
       i = byEvent(job.id);
@@ -346,7 +346,6 @@ export function ledger(
       !matches(i, c) ||
       c.text !== approvedForm(db, job.id) ||
       i.authority !== authority() ||
-      now >= i.expires ||
       !live(db, job, now) ||
       !db
         .prepare(`SELECT 1 FROM decision WHERE id=? AND principal=? AND authority=? AND action='approve'
@@ -354,6 +353,11 @@ export function ledger(
         .get(i.id, i.principal, i.authority, i.revision - 1, i.digest, i.created, i.expires)
     )
       throw Error("inactive approval");
+    return { i, now };
+  }
+  function ready(job: Claim, c: Source, check: () => void) {
+    const { i, now } = browserApproval(job, c, check);
+    if (now >= i.expires) throw Error("approval expired");
     return i;
   }
   function consume(job: Claim, c: Source, check: () => void, attempt: string, held: string) {
@@ -591,6 +595,11 @@ export function ledger(
   return {
     browser: !!site,
     ready,
+    expireReady(job: Claim, c: Source, check: () => void) {
+      const { i, now } = browserApproval(job, c, check);
+      if (now < i.expires || expire(i, now).status !== "closed")
+        throw Error("approval not retired");
+    },
     consume,
     lookup(job: Claim, check: () => void) {
       const i = byEvent(job.id);

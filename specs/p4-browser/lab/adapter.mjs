@@ -39,6 +39,10 @@ test("AC01.1–3 real isolated actor and unique outlet", async () => {
   const gate = {
     begin(a) {
       commands.push(a.step);
+      return { generation: 1, expires: a.expires };
+    },
+    admit(_a, send) {
+      send();
     },
     held(a) {
       held.push(a.step);
