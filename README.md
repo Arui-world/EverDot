@@ -4,7 +4,7 @@
 
 [P2 精确审批与副作用恢复](specs/p2-approval/report.md#验收与交接)已验收。默认禁用工具，审批写入仅限新建隔离实例，见[本机审批与恢复手册](docs/p2-local.md)。
 
-[P3 本机委托工作台](docs/p3-local.md)提供定时跟进、人工确认、审批和交付查询。当前待独立审查，见[验证与交接](specs/p3-goals/report.md#验收与交接)。
+[P3 本机委托工作台](docs/p3-local.md)已验收并合入主分支，见[验证与交接](specs/p3-goals/report.md#验收与交接)。[P4 浏览器委托](docs/p4-local.md)已验收，仅在专用合成活动实例开放，见[验收范围与限制](specs/p4-browser/report.md#验收与交接)。
 
 先读 [架构基线](docs/architecture.md)，再按任务阅读 [项目指令](AGENTS.md) 和 [开发流程](docs/development.md)。准备 Git 与 Node ≥ 22.19，在根目录运行 `node scripts/check.cjs` 和 `node --test tests/engineering.test.cjs`。无需安装 npm 包或提供私有文档、网络和密钥。
 

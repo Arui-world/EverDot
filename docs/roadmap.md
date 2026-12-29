@@ -1,11 +1,11 @@
 # EverDot 分阶段开发路线图
 
-> 用户于 2026-12-25 验收 P0，于 2026-12-27 验收 [P1](../specs/p1-private-chat/report.md) 和 [P2](../specs/p2-approval/report.md#验收与交接)。[P3](../specs/p3-goals/tasks.md) 已获实施授权，尚未验收。路线图以架构 v1.5、已接受的 ADR 和已确认规格为依据。
+> 用户于 2026-12-25 验收 P0，于 2026-12-27 验收 [P1](../specs/p1-private-chat/report.md) 和 [P2](../specs/p2-approval/report.md#验收与交接)，于 2026-12-28 确认 [P3](../specs/p3-goals/report.md#验收与交接) 完成，于 2026-12-29 验收 [P4](../specs/p4-browser/report.md#验收与交接)。路线图以架构 v1.5、已接受的 ADR 和已确认规格为依据。
 
 ## 1. 目标、现状与交付口径
 
 - **产品目标**：个人或小团队可将跨会话、跨时间的任务长期委托给 Dot；用户能审批精确动作、恢复中断的任务，并从证据追溯结果。它不是单轮 Chatbot、Coding Agent 或云电脑产品。
-- **当前状态**　P2 在 [P1 单机私聊](p1-local.md)基础上交付了精确审批、受控写入、效果对账与审计。默认禁用工具，只有新建隔离实例可审批创建私有文本，见[本机手册](p2-local.md)。沿用[架构基线](architecture.md) v1.5 §18 和 [ADR-0001](adr/0001-p0-runtime-and-storage.md)。
+- **当前状态**　[P3 本机工作台](p3-local.md)已支持定时跟进、预算、人工确认、审批与跨期交付。默认禁用工具，只有新建隔离实例可审批创建私有文本，见[本机手册](p2-local.md)。[P4 合成活动实例](p4-local.md)支持隔离查询和审批报名，模型使用本地替身。沿用[架构基线](architecture.md) v1.5 §18 和 [ADR-0001](adr/0001-p0-runtime-and-storage.md)。
 - **第一条可运行链路（P1）**：一个用户、一个 Dot、私聊 Web/API、真实模型只读任务，从事件落盘到检查点、结果 Outbox 与同一客户端查看；受控替身用于自动化测试。不允许真实写工具。
 - **可用核心闭环（P0–P3，内部 MVP）**：在上述基础上，受控副作用的内容绑定审批、拒绝/过期、崩溃与对账、Goal 跨会话推进、预算和定时唤醒全部贯通。
 - **首个有真实实用价值的 MVP（到 P4）**：在隔离环境完成真实网页读取、导航或填表等长期委托，能够跨重启继续，需写入时请求批准，最终交付可核验成果。后续阶段是完整目标的增量，不因 MVP 达成而取消记忆、多 Dot/群聊、设备、IM 和正式实验。
@@ -141,7 +141,7 @@ memory：独立的 SQLite/FTS5 记忆域，有权限的检索和写入经既有�
 
 ### P3 · 长期 Goal、Timer 与任务可见性
 
-**规格已确认** · [本机演示](p3-local.md) · [任务与审查入口](../specs/p3-goals/tasks.md#风险与审查) · [需求与验收](../specs/p3-goals/requirements.md) · [设计](../specs/p3-goals/design.md)
+**已验收** · [验收与交接](../specs/p3-goals/report.md#验收与交接) · [本机演示](p3-local.md) · [任务与审查入口](../specs/p3-goals/tasks.md#风险与审查) · [需求与验收](../specs/p3-goals/requirements.md) · [设计](../specs/p3-goals/design.md)
 
 **目标**：让用户提交目标与完成条件，任务可跨 Run、跨会话访问、跨时间推进并有预算和持久证据。
 
@@ -169,6 +169,8 @@ memory：独立的 SQLite/FTS5 记忆域，有权限的检索和写入经既有�
 - Agent Evaluation：多 Run 目标保持、在到期窗口推进、重复执行次数、完成证据、预算与人工等待时间；用初始场景扩充原有样本。
 
 ### P4 · Browser Use、隔离执行与实用 MVP
+
+**已验收** · [本机演示](p4-local.md) · [验收记录与限制](../specs/p4-browser/report.md#验收与交接) · [任务与审查入口](../specs/p4-browser/tasks.md#风险与审查) · [需求与验收](../specs/p4-browser/requirements.md) · [设计](../specs/p4-browser/design.md)
 
 **目标**：让长期委托执行真实网页任务，通过同一网关记录每个动作并交付可信证据。
 
@@ -342,4 +344,4 @@ memory：独立的 SQLite/FTS5 记忆域，有权限的检索和写入经既有�
 3. 每阶段出口先跑 `node scripts/check.cjs` 与 `node --test tests/engineering.test.cjs`，应用存在后再跑已配置的静态/类型/构建和相关测试；影响模型行为另跑评测，记录测试命令、退出码、证据、未执行项及原因。
 4. 按当前阶段范围维护规格及受影响文档，提交/推送/部署和 Skill 规则变化必须有明确授权。阶段验收以用户确认记录为准。
 
-**P0、P1、P2 已验收。** P3 从 [P2 验收与交接](../specs/p2-approval/report.md#验收与交接)接续。当前待审版本与下一步见 [P3 交接](../specs/p3-goals/report.md#验收与交接)。真实模型调用需单独授权。
+**P0–P4 已验收。** [P4 验收](../specs/p4-browser/report.md#验收与交接)覆盖本机隔离浏览器和受控合成站点。真实模型调用需单独授权。

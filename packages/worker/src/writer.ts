@@ -32,6 +32,20 @@ export function isolatedCheck(db: DatabaseSync, session: string, check: () => vo
     host.lock.close();
   }
 }
+export async function isolateBrowserStartup(store: Store) {
+  const scope = store.browser;
+  if (!scope) return true;
+  const host = isolate(store.db, store.session);
+  if (!host) return false;
+  try {
+    if (!scope.current()) throw Error("wrong browser instance");
+    const { isolatePrevious } = await import("../../computer/src/docker.js");
+    await isolatePrevious(scope.instance);
+    return scope.current();
+  } finally {
+    host.lock.close();
+  }
+}
 export function acquireWriter(store: Store, worker: Consumer, job: Claim) {
   const { db, session, write } = store;
   if (!belongsTo(worker, store) || !worker.current(job) || !store.authorized())

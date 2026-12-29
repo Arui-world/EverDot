@@ -1,4 +1,7 @@
-import { live, paused, sameGrant } from "./goals.js";
+import { browserPolicy } from "../../core/src/browser.js";
+import { browserTool } from "../../core/src/approval.js";
+import { approvedForm, terminal, permitFor, type SiteBinding } from "./browser-approval.js";
+import { live, paused, sameGrant, stopGoal } from "./goals.js";
 import { privateStep } from "../../core/src/goal.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -36,11 +39,18 @@ type Card = Intent & {
 const query = `SELECT i.*,a.state,a.revision,a.parked,x.status,x.version,x.result,x.claimed
  FROM intent i JOIN approval a ON i.id=a.id LEFT JOIN effect x ON x.id=i.id`;
 type Write = <T>(fn: () => T) => T;
-export function ledger(db: DatabaseSync, write: Write, session: string, objects: Vault) {
+export function ledger(
+  db: DatabaseSync,
+  write: Write,
+  session: string,
+  objects: Vault,
+  site?: SiteBinding,
+) {
+  const mode = site ? browserPolicy : policy;
   const binding = db
     .prepare("SELECT principal,dot,chat FROM binding WHERE id=1 AND session=?")
     .get(session) as { principal: string; dot: string; chat: string };
-  if (!binding || db.prepare("SELECT mode FROM installation").get()?.mode !== policy)
+  if (!binding || db.prepare("SELECT mode FROM installation").get()?.mode !== mode)
     throw Error("wrong instance");
   function valid(i: Card) {
     return (
@@ -74,7 +84,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       !db.isTransaction ||
       db
         .prepare("UPDATE installation SET observed=? WHERE id=1 AND observed<=? AND mode=?")
-        .run(now, now, policy).changes !== 1
+        .run(now, now, mode).changes !== 1
     )
       throw Error("clock or policy changed");
     return now;
@@ -86,7 +96,8 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
     const value = objects.open("intent", i, i.secret);
     const raw = JSON.parse(value);
     const content = originalText({ text: raw.at(-4) });
-    if (hash(value) !== i.digest || value !== snapshot(i, content)) throw Error("intent changed");
+    if (hash(value) !== i.digest || value !== snapshot(i, content, !!site))
+      throw Error("intent changed");
     return content;
   }
   function matches(i: Card, c: Source) {
@@ -125,6 +136,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
           c.submission
       )
         throw Error("submission mismatch");
+      if (site && (!job.goal || c.text !== approvedForm(db, job.id))) return null;
       const existing = byEvent(c.event);
       if (existing) {
         if (!matches(existing, c)) {
@@ -134,7 +146,12 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
         return expire(existing, now);
       }
       if (job.goal) {
-        if (!privateStep(job.goal) || c.text !== job.goal.spec.text || !live(db, job, now))
+        if (
+          (site
+            ? c.text !== approvedForm(db, job.id)
+            : !privateStep(job.goal) || c.text !== job.goal.spec.text) ||
+          !live(db, job, now)
+        )
           return null;
         if (
           db
@@ -163,7 +180,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
         authority: authority(),
         session,
       };
-      const encoded = snapshot(i, originalText({ text: value }));
+      const encoded = snapshot(i, originalText({ text: value }), !!site);
       const digest = hash(encoded);
       const secret = objects.seal("intent", { ...i, digest }, encoded);
       db.prepare(`INSERT INTO intent(id,event,origin,session,principal,dot,chat,authority,submission,task,assistant,call,target,effectKey,created,expires,digest,secret)
@@ -315,7 +332,83 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       return { card: i, reused: false as const, observed };
     });
   }
+  function browserApproval(job: Claim, c: Source, check: () => void) {
+    check();
+    const now = clock(),
+      i = byEvent(job.id);
+    if (
+      !site ||
+      !job.goal ||
+      !i ||
+      i.state !== "approved" ||
+      i.status !== "ready" ||
+      i.claimed !== null ||
+      !matches(i, c) ||
+      c.text !== approvedForm(db, job.id) ||
+      i.authority !== authority() ||
+      !live(db, job, now) ||
+      !db
+        .prepare(`SELECT 1 FROM decision WHERE id=? AND principal=? AND authority=? AND action='approve'
+        AND revision=? AND digest=? AND at>=? AND at<?`)
+        .get(i.id, i.principal, i.authority, i.revision - 1, i.digest, i.created, i.expires)
+    )
+      throw Error("inactive approval");
+    return { i, now };
+  }
+  function ready(job: Claim, c: Source, check: () => void) {
+    const { i, now } = browserApproval(job, c, check);
+    if (now >= i.expires) throw Error("approval expired");
+    return i;
+  }
+  function consume(job: Claim, c: Source, check: () => void, attempt: string, held: string) {
+    const i = ready(job, c, check);
+    const p = permitFor(db, i, attempt, c.text);
+    const at = clock();
+    if (
+      at >= i.expires ||
+      !live(db, job, at) ||
+      db
+        .prepare(`UPDATE browser_dispatch SET consumed=? WHERE attempt=? AND state='open' AND held=? AND effectKey=? AND consumed IS NULL
+       AND EXISTS(SELECT 1 FROM browser_attempt t JOIN browser_action a ON a.id=t.action WHERE t.id=? AND t.run=?
+       AND t.event=? AND t.expires>? AND a.name='submit' AND a.task=? AND a.call=?)`)
+        .run(at, attempt, held, i.effectKey, attempt, job.run, job.id, at, i.task, i.call)
+        .changes !== 1 ||
+      db
+        .prepare(
+          "UPDATE effect SET status='inflight',version=version+1,run=?,claimed=? WHERE id=? AND status='ready'",
+        )
+        .run(job.run, at, i.id).changes !== 1 ||
+      db
+        .prepare(
+          "UPDATE approval SET state='consumed',revision=revision+1 WHERE id=? AND state='approved'",
+        )
+        .run(i.id).changes !== 1
+    )
+      throw Error("stale browser attempt");
+    db.prepare("INSERT INTO browser_claim VALUES(?,?,?,?)").run(
+      i.id,
+      attempt,
+      JSON.stringify(p),
+      at,
+    );
+    audit(job.id, job.run, "runtime", "claimed");
+    check();
+    if (clock() >= i.expires || !live(db, job)) throw Error("expired");
+    return p;
+  }
   function verify(i: Card) {
+    if (site) {
+      const content = text(i),
+        proof = terminal(db, site, i, content);
+      if (
+        i.status !== "confirmed" ||
+        proof.state !== "confirmed" ||
+        !i.result ||
+        objects.open("result", i, i.result) !== JSON.stringify(proof)
+      )
+        throw Error("wrong receipt");
+      return { text: content, proof: { ...proof, bytes: bytes(JSON.stringify(proof)) } };
+    }
     const obj = objects.read(i);
     if (
       i.status !== "confirmed" ||
@@ -328,19 +421,27 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
   }
   function finish(i: Card, run: string | null, check: () => void) {
     let result: string | null = null;
+    let outcome: string = "unknown";
     try {
-      const obj = objects.read(i);
-      const proof = conclusion(i.effectKey, i.digest, {
-        kind: "receipt",
-        key: obj.proof.effectKey,
-        digest: obj.proof.digest,
-      });
-      if (proof === "confirmed" && obj.text === text(i))
-        result = objects.seal("result", i, JSON.stringify(obj.proof));
+      if (site) {
+        const receipt = terminal(db, site, i, text(i));
+        result = objects.seal("result", i, JSON.stringify(receipt));
+        outcome = receipt.state;
+      } else {
+        const obj = objects.read(i);
+        const proof = conclusion(i.effectKey, i.digest, {
+          kind: "receipt",
+          key: obj.proof.effectKey,
+          digest: obj.proof.digest,
+        });
+        if (proof === "confirmed" && obj.text === text(i))
+          result = objects.seal("result", i, JSON.stringify(obj.proof));
+        if (result) outcome = "confirmed";
+      }
     } catch {
       /* Missing and unverifiable receipts both leave the effect uncertain. */
     }
-    const status = result ? "confirmed" : "unknown";
+    const status = outcome;
     write(() => {
       check();
       if (
@@ -351,12 +452,23 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
           .run(status, result, i.id, i.version, i.status).changes !== 1
       )
         throw Error("stale result");
-      audit(i.event, run, run ? "runtime" : "system", `private_object:${status}`);
+      if (site && status === "not_applied") {
+        const row = db.prepare("SELECT goal FROM goal_step WHERE event=?").get(i.event);
+        if (!row) throw Error("missing goal");
+        stopGoal(db, String(row.goal), "station_refused", Date.now());
+      }
+      audit(
+        i.event,
+        run,
+        run ? "runtime" : "system",
+        site ? `activity:${status}` : `private_object:${status}`,
+      );
       check();
     });
     return status;
   }
   function invoke(job: Claim, c: Source, check: () => void, barrier?: (point: string) => void) {
+    if (site) return "blocked";
     const entry = claim(job, c, check);
     if (!entry) return "blocked";
     if (entry.reused) return "confirmed";
@@ -415,7 +527,7 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
               .run(i.id, i.version, Number(startup)).changes !== 1
           )
             return;
-          audit(i.event, null, "system", "query_private_object");
+          audit(i.event, null, "system", site ? "query_activity" : "query_private_object");
           return byId(i.id);
         });
         if (card) finish(card, null, () => {});
@@ -463,9 +575,9 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
       principal: i.principal,
       dot: i.dot,
       session: i.session,
-      tool: toolName,
+      tool: site ? browserTool : toolName,
       version: 1,
-      scope: "private/create",
+      scope: site ? "activity/register" : "private/create",
       target: i.target,
       text: content,
       escaped: visibleText(content),
@@ -481,6 +593,19 @@ export function ledger(db: DatabaseSync, write: Write, session: string, objects:
     };
   }
   return {
+    browser: !!site,
+    ready,
+    expireReady(job: Claim, c: Source, check: () => void) {
+      const { i, now } = browserApproval(job, c, check);
+      if (now < i.expires || expire(i, now).status !== "closed")
+        throw Error("approval not retired");
+    },
+    consume,
+    lookup(job: Claim, check: () => void) {
+      const i = byEvent(job.id);
+      if (!site || !i || i.status !== "inflight") throw Error("wrong lookup");
+      return finish(i, job.run, check);
+    },
     isPaused: (job: Claim) => paused(db, job),
     byId,
     byEvent,

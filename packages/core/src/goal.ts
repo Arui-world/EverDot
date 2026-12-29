@@ -1,5 +1,6 @@
 import { parseMessage } from "./message.js";
 import { originalText } from "./approval.js";
+import type { BrowserGoal } from "./browser.js";
 
 export const duration = 1_800_000;
 export const states = {
@@ -15,7 +16,8 @@ export const states = {
 } as const;
 export type State = keyof typeof states;
 export const terminal = (state: State) => ["completed", "stopped", "cancelled"].includes(state);
-export type GoalSpec = {
+export type GoalSpec = LegacyGoal | BrowserGoal;
+export type LegacyGoal = {
   key: string;
   objective: string;
   count: number;
@@ -78,7 +80,7 @@ export function flatJson(raw: string) {
     throw Error("invalid fields");
   return value;
 }
-export function parseGoal(raw: string, allowWrite: boolean): GoalSpec | null {
+export function parseGoal(raw: string, allowWrite: boolean): LegacyGoal | null {
   try {
     const data = flatJson(raw);
     const {
@@ -163,6 +165,8 @@ export type Progress = {
   confirmation: string | null;
 };
 export function contextFor(p: Progress) {
+  if (p.spec.result === "browser_read" || p.spec.result === "browser_register")
+    return JSON.stringify(["browser-v1", p.id, p.spec, p.ordinal, p.previous]);
   return JSON.stringify([
     1,
     p.id,
@@ -179,6 +183,8 @@ export function privateStep(p: Progress) {
   return p.spec.result === "private_text" && p.ordinal === p.spec.count;
 }
 export function answerFor(p: Progress, digest: string) {
+  if (p.spec.result !== "record" && p.spec.result !== "private_text")
+    throw Error("browser evidence required");
   return JSON.stringify([
     1,
     p.id,
@@ -192,6 +198,8 @@ export function answerFor(p: Progress, digest: string) {
   ]);
 }
 export function summary(spec: GoalSpec) {
+  if (spec.result !== "record" && spec.result !== "private_text")
+    throw Error("browser evidence required");
   return (
     "已生成 " +
     spec.count +

@@ -7,6 +7,12 @@ import { claimGoal, GoalEvidenceConflict, GoalInactive, type Work } from "./goal
 import type { Ledger } from "./ledger.js";
 export type Store = {
   approvals?: Ledger;
+  browser?: {
+    instance: string;
+    site: string;
+    current(): boolean;
+    vault: ReturnType<typeof import("../../evidence/src/browser-vault.js").browserVault>;
+  };
   db: DatabaseSync;
   session: string;
   verifyOriginal(row: Record<string, unknown>): void;
@@ -34,17 +40,17 @@ export function queueBlocked(db: DatabaseSync) {
 
 // Preserve ordinary FIFO even when its head is awaiting a decision. Only
 // safely parked Goals may be skipped. Presence uses the same selection rule.
-export function nextCandidate(store: Store, clock = Date.now) {
+export function nextCandidate(store: Store, clock = Date.now, exclude = "") {
   const { db } = store;
   const row = db
     .prepare(`SELECT e.id,e.input,e.state,e.submission,e.created,s.deadline,g.state AS goalState
       FROM event e LEFT JOIN goal_step s ON s.event=e.id LEFT JOIN goal g ON g.id=s.goal
       LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
-      WHERE e.box=1 AND e.state NOT IN ('done','failed') AND
+      WHERE e.box=1 AND e.id<>? AND e.state NOT IN ('done','failed') AND
       (s.event IS NULL OR (g.state IN ('ready','running','waiting_approval') AND
        NOT (coalesce(a.parked,0)=1 AND a.state='pending')))
       ORDER BY (e.state='claimed') DESC,e.seq LIMIT 1`)
-    .get();
+    .get(exclude);
   if (!row || row.state === "review") return null;
   if (store.approvals) {
     const card = store.approvals.byEvent(row.id as string);

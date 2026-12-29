@@ -245,6 +245,79 @@ export function verifyOriginal(base: string, session: string, row: Record<string
       identity(path) !== m.fileId
     )
       throw Error("wrong answer");
+    if (Array.isArray(row.browserCalls)) {
+      const tools = db
+        .prepare(
+          "SELECT id,record,status,conversation_id FROM tasks WHERE kind='pi.tool' ORDER BY id",
+        )
+        .all();
+      if (tools.length !== row.browserCalls.length) throw Error("wrong tool count");
+      const results = db
+        .prepare(
+          "SELECT id FROM entries WHERE conversation_id=? AND json_extract(record,'$.kind')='pi.tool-result' ORDER BY id",
+        )
+        .all(root);
+      if (results.length !== tools.length) throw Error("wrong result count");
+      let prior = saved.entry;
+      for (const [index, tool] of tools.entries()) {
+        const expected = row.browserCalls[index],
+          data = JSON.parse(String(tool.record)),
+          call = data.input;
+        if (
+          tool.id !== expected.task ||
+          data.id !== tool.id ||
+          tool.status !== "terminal" ||
+          tool.conversation_id !== root ||
+          call.kind !== "model" ||
+          call.unoffered ||
+          call.callId !== expected.id ||
+          call.assistant <= prior ||
+          call.assistant >= saved.answer ||
+          (expected.assistant && expected.assistant !== call.assistant)
+        )
+          throw Error("wrong tool");
+        const response = entry(call.assistant).model[0];
+        const block = response.content[0];
+        if (
+          response.role !== "assistant" ||
+          response.stopReason !== "toolUse" ||
+          response.content.length !== 1 ||
+          block.type !== "toolCall" ||
+          block.name !== "activity" ||
+          block.id !== expected.id ||
+          block.argumentsError !== undefined ||
+          JSON.stringify(block.arguments) !== JSON.stringify({ text: expected.text })
+        )
+          throw Error("wrong tool source");
+        const outcome = data.state?.outcome;
+        const resultId = outcome?.result?.entryId;
+        if (
+          data.conversationId !== root ||
+          data.kind !== "pi.tool" ||
+          data.state?.status !== "terminal" ||
+          outcome?.status !== "completed" ||
+          outcome.result?.kind !== "model" ||
+          resultId !== results[index]?.id ||
+          resultId <= call.assistant ||
+          resultId >= saved.answer
+        )
+          throw Error("wrong tool outcome");
+        const result = entry(resultId);
+        const message = result.model[0];
+        if (
+          result.byTaskId !== tool.id ||
+          message.role !== "toolResult" ||
+          message.toolCallId !== expected.id ||
+          message.toolName !== "activity" ||
+          message.isError !== false ||
+          message.content?.length !== 1 ||
+          message.content[0].type !== "text" ||
+          message.content[0].text !== "confirmed"
+        )
+          throw Error("wrong tool result");
+        prior = resultId;
+      }
+    }
   } finally {
     db.close();
   }

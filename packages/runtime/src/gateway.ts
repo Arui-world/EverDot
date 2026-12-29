@@ -19,7 +19,12 @@ import {
   type ConversationId,
   type Submission,
 } from "@earendil-works/pi-durable";
-import { originalText, singleCall, toolName } from "../../core/src/approval.js";
+import {
+  browserTool,
+  originalText,
+  singleCall,
+  toolName as privateName,
+} from "../../core/src/approval.js";
 import type { Claim } from "../../worker/src/inbox.js";
 import type { Ledger } from "../../worker/src/ledger.js";
 import type { Attempts, Execution } from "./model.js";
@@ -54,7 +59,7 @@ export function privateModel(
     const response =
       save && !card && last?.role === "user"
         ? fauxAssistantMessage(
-            fauxToolCall(toolName, { text: job.input.slice(6) }, { id: `save-${job.id}` }),
+            fauxToolCall(privateName, { text: job.input.slice(6) }, { id: `save-${job.id}` }),
             { stopReason: "toolUse" },
           )
         : fauxAssistantMessage(
@@ -76,7 +81,9 @@ export function gateway(
   handle: () => Harness | undefined,
   storage: Storage,
   options: Execution,
+  browser?: import("./browser.js").BrowserRunner,
 ) {
+  const toolName = browser ? browserTool : privateName;
   const registry = createRegistry();
   let bound: number | undefined;
   async function source(task: TaskId, conversation: ConversationId, call: string, args: unknown) {
@@ -111,6 +118,7 @@ export function gateway(
       response.content.filter((c) => c.type === "toolCall"),
       call,
       args,
+      toolName,
     );
     return { event: job.id, task, submission: bound, assistant, call, text };
   }
@@ -124,7 +132,9 @@ export function gateway(
   const sleep = () => ({ sleep: { signals: [resumeGoal.key(parkKey())] } });
   const tool = defineTool({
     name: toolName,
-    description: "Create one private text artifact",
+    description: browser
+      ? "Perform the next activity operation"
+      : "Create one private text artifact",
     parameters: obj({ text: str() }),
     callers: ["model"],
     replay: "safe",
@@ -136,7 +146,7 @@ export function gateway(
       try {
         const c = await source(api.taskId, api.conversationId, api.callId, args);
         options.checkpoint?.("execute");
-        status = book.invoke(job, c, check, options.checkpoint);
+        status = browser ? await browser.invoke(c) : book.invoke(job, c, check, options.checkpoint);
       } catch {
         status = "blocked";
       }
@@ -149,6 +159,7 @@ export function gateway(
       try {
         if (call.parent || call.name !== toolName) return { block: "unregistered" };
         const c = await source(api.taskId, api.conversationId, call.id, call.arguments);
+        if (browser) options.checkpoint?.("browser_proposal");
         const original = (await api.entry(c.assistant, context))?.model?.[0];
         if (
           original?.role !== "assistant" ||
@@ -156,12 +167,17 @@ export function gateway(
             original.content.filter((x) => x.type === "toolCall"),
             call.id,
             call.arguments,
+            toolName,
           ) !== c.text
         )
           return { block: "invalid" };
+        if (browser?.read(c)) {
+          if (hold()) return sleep();
+          return { arguments: { text: c.text } };
+        }
         if (job.goal) options.checkpoint?.("before_proposal");
         if (hold()) return sleep();
-        const i = book.propose(job, c, check);
+        const i = book.propose(job, browser ? browser.freeze(c) : c, check);
         if (!i && hold()) return sleep();
         if (!i) return { block: "conflict" };
         // A signal only wakes the task. Pi forbids sleeping twice on a spent
@@ -186,7 +202,7 @@ export function gateway(
   // replace the gate without changing the agent's extension or tool count.
   Object.freeze(gate.handlers);
   const extension = defineExtension({
-    name: "private",
+    name: browser ? "activity" : "private",
     tools: Object.freeze([Object.freeze(tool)]),
     hooks: Object.freeze([Object.freeze(gate)]),
   });
@@ -217,7 +233,14 @@ export function gateway(
             (t) => t.record.kind === "pi.tool" && t.state.kind === "sleeping",
           )?.record;
       if (task?.state.status !== "sleeping") continue;
-      if (hold() || (i?.state === "pending" && Date.now() < i.expires)) return null;
+      if (hold()) return null;
+      if (i?.state === "pending" && Date.now() < i.expires) {
+        // Keep the preview only within this same live writer. Relinquishing
+        // the claim always destroys it and recovery pays for a fresh replay.
+        if (!browser?.hasPreview() || !options.keepPreview?.()) return null;
+        await delay(100, null);
+        continue;
+      }
       const resume = task.state.signals?.find((s) => s.signal === resumeGoal.name)?.key;
       if (resume && job.goal) {
         if (

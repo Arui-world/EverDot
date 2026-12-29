@@ -22,6 +22,7 @@ export function localRequest(
   maximum: number,
   receive: () => LocalResult,
   checkpoint?: Execution["checkpoint"],
+  batch?: { reserve(id: number): void; active(id: number): boolean; send(id: number): LocalResult },
 ) {
   const { db, write } = store,
     p = job.goal;
@@ -51,7 +52,7 @@ export function localRequest(
       db.prepare("SELECT count(*) n FROM goal_request WHERE event=? AND state<>'void'").get(job.id)
         ?.n,
     );
-    if (!fits(12, used, 1) || used >= 2) {
+    if (!fits(store.browser ? 12 : 2, used, 1)) {
       stopGoal(db, p.id, "steps", Date.now());
       return null;
     }
@@ -74,6 +75,7 @@ export function localRequest(
     db.prepare(
       "INSERT INTO goal_request(id,event,generation,writer,digest,state,maximum) VALUES(?,?,?,?,?,'reserved',?)",
     ).run(request, job.id, p.generation, writer.generation, digest, maximum);
+    batch?.reserve(request);
     return request;
   });
   if (id === null) throw Error("stopped");
@@ -97,7 +99,7 @@ export function localRequest(
       throw Error("reservation mismatch");
     // This stack still owns the single-use handoff. A withdrawn grant invalidates
     // writer.check(), but cannot make a call that we have not entered ambiguous.
-    if (sameGrant(db, job.id) && eligible()) return true;
+    if (sameGrant(db, job.id) && eligible() && (!batch || batch.active(Number(id)))) return true;
     settle(store, read(), "void");
     return false;
   }
@@ -106,7 +108,7 @@ export function localRequest(
   checkpoint?.("armed");
   const response = write(() => {
     if (!transition("armed", "admitted")) return null;
-    return receive();
+    return batch ? batch.send(id) : receive();
   });
   if (!response) throw Error("stopped");
   checkpoint?.("received");

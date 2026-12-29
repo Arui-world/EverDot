@@ -9,7 +9,14 @@ import { recoverRequests } from "../../worker/src/goal-billing.js";
 import { goalModel } from "./goal-model.js";
 import { contextFor, privateStep } from "../../core/src/goal.js";
 import { live, paused, getGoal } from "../../worker/src/goals.js";
-import { manifest, finishGoal, verifyArtifact } from "../../worker/src/goal-results.js";
+import { rebuild } from "../../worker/src/browser-results.js";
+import {
+  completionEvidence,
+  records,
+  manifest,
+  finishGoal,
+  verifyArtifact,
+} from "../../worker/src/goal-results.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -22,7 +29,8 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { acquireWriter } from "../../worker/src/writer.js";
 import { gateway, privateModel } from "./gateway.js";
-import { toolName } from "../../core/src/approval.js";
+import { browserRunner, type BrowserRunner } from "./browser.js";
+import { browserTool, toolName } from "../../core/src/approval.js";
 import { diagnostic } from "../../worker/src/log.js";
 import type { Store, Claim, Consumer } from "../../worker/src/inbox.js";
 import { attempts, localModel, type Execution } from "./model.js";
@@ -65,10 +73,16 @@ async function access(
   if (!writer) return null;
   let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
   let harness: Harness | undefined;
+  let browser: BrowserRunner | undefined;
   let closing: Promise<void> | undefined;
   try {
     writer.check();
     const p = job.goal;
+    if (
+      !!store.browser !==
+      (p?.spec.result === "browser_read" || p?.spec.result === "browser_register")
+    )
+      throw Error("browser gateway unavailable");
     const mapping = store.db
       .prepare("SELECT phase,fileId,root,marker FROM goal_step WHERE event=?")
       .get(job.id) as Mapping | undefined;
@@ -87,7 +101,11 @@ async function access(
         throw Error("unconfirmed generation");
       const goal = getGoal(store.db, p.id);
       if (!goal || !live(store.db, job)) throw Error("inactive goal");
-      manifest(store, goal, p.ordinal - 1);
+      if (!store.browser) manifest(store, goal, p.ordinal - 1);
+      else if (options) {
+        if (p.ordinal > 1) rebuild(store, goal, records(store, p.id));
+        browser = await browserRunner(store, job, writer, options);
+      }
       validateMarker(mapping, store.session, job.id, p.id, p.ordinal);
       verifyHistory(store, job, writer.check);
       writer.check();
@@ -112,8 +130,8 @@ async function access(
     writer.check();
     if (store.approvals && options?.qwen) throw Error("private mode is local");
     const gate =
-      store.approvals && options && (!p || privateStep(p))
-        ? gateway(store.approvals, job, writer.check, () => harness, storage, options)
+      store.approvals && options && (!p || privateStep(p) || browser)
+        ? gateway(store.approvals, job, writer.check, () => harness, storage, options, browser)
         : undefined;
     const models = createModels();
     const seal = () => {
@@ -130,9 +148,22 @@ async function access(
       models.setProvider(qwenProvider(audit, job, writer.check, options.qwen));
     } else {
       const faux = fauxProvider();
-      models.setProvider(faux.provider);
+      const provider = faux.provider;
+      const runner = browser;
+      models.setProvider(
+        runner
+          ? {
+              ...provider,
+              stream: (model, context, options) =>
+                provider.stream(model, runner.project(context, seal), options),
+              streamSimple: (model, context, options) =>
+                provider.streamSimple(model, runner.project(context, seal), options),
+            }
+          : provider,
+      );
       if (options) {
-        if (p) faux.setResponses(Array(3).fill(goalModel(store, job, writer, options, seal)));
+        if (browser) faux.setResponses(Array(13).fill(browser.model(seal)));
+        else if (p) faux.setResponses(Array(3).fill(goalModel(store, job, writer, options, seal)));
         else if (store.approvals)
           faux.setResponses(Array(3).fill(privateModel(store.approvals, job, audit, options)));
         else {
@@ -185,7 +216,7 @@ async function access(
         agent.model.modelId !== model.modelId ||
         (gate
           ? agent.tools.length !== 1 ||
-            agent.tools[0]?.name !== toolName ||
+            agent.tools[0]?.name !== (browser ? browserTool : toolName) ||
             agent.extensions.length !== 1
           : agent.tools.length) ||
         agent.deferred.length ||
@@ -385,12 +416,24 @@ async function access(
       const text = answer.content[0].text;
       const task = entry.byTaskId;
       await options.barrier?.("settled");
+      const proof = browser
+        ? completionEvidence(store, job, task, Number(completed.answer), text)
+        : undefined;
       const artifact = p && privateStep(p) ? verifyArtifact(store, job.id, p.spec) : undefined;
       return worker.settle(job, "done", null, () => {
         writer.check();
         db.prepare("UPDATE event SET task=? WHERE id=?").run(task, job.id);
         if (p)
-          finishGoal(store, job, Number(completed.answer), task, text, options.publish, artifact);
+          finishGoal(
+            store,
+            job,
+            Number(completed.answer),
+            task,
+            text,
+            options.publish,
+            proof,
+            artifact,
+          );
         else {
           if (store.approvals) store.approvals.audit(job.id, job.run, "worker", "outbox");
           options.publish(text);
@@ -432,6 +475,10 @@ async function access(
     if (closing) await closing;
     else if (harness) await harness.close(ctx);
     else if (storage) await storage.close(ctx);
-    writer.release();
+    try {
+      await browser?.close();
+    } finally {
+      writer.release();
+    }
   }
 }

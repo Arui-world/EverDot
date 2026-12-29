@@ -1,3 +1,5 @@
+import { browserPolicy } from "./browser.js";
+export const browserTool = "activity";
 export const toolName = "save_private_text";
 export const policy = "private-text-v1";
 export const logLimit = 10_000_000;
@@ -55,6 +57,7 @@ export function singleCall(
   calls: readonly { id: string; name: string; arguments: unknown; argumentsError?: string }[],
   id: string,
   args: unknown,
+  expectedName = toolName,
 ) {
   const c = calls[0];
   if (
@@ -63,16 +66,16 @@ export function singleCall(
     !id ||
     id.length > 256 ||
     c.id !== id ||
-    c.name !== toolName ||
+    c.name !== expectedName ||
     c.argumentsError !== undefined ||
     originalText(c.arguments) !== originalText(args)
   )
     throw Error("invalid_round");
   return originalText(args);
 }
-export function snapshot(i: Intent, text: string) {
+export function snapshot(i: Intent, text: string, browser = false) {
   return JSON.stringify([
-    policy,
+    browser ? browserPolicy : policy,
     i.id,
     i.effectKey,
     i.session,
@@ -85,12 +88,12 @@ export function snapshot(i: Intent, text: string) {
     i.dot,
     i.chat,
     i.authority,
-    toolName,
+    browser ? browserTool : toolName,
     1,
-    "L1",
-    "private",
+    browser ? "L2" : "L1",
+    browser ? "activity" : "private",
     i.target,
-    "create",
+    browser ? "register" : "create",
     text,
     bytes(text),
     i.created,

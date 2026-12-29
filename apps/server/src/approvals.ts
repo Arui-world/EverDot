@@ -64,7 +64,7 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
         )
         .get(s.session, config.principal, config.dot, config.chat)
     )
-      return { actor: "auditor", content: audit.content };
+      return { actor: "auditor", content: !s.browser && audit.content };
     return null;
   };
   const denied = (c: Context) => c.json({ error: "denied" }, 401);
@@ -203,7 +203,13 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       if (!access) return denied(c);
       const id = db.prepare("SELECT id FROM intent WHERE target=?").get(c.req.param("id"))?.id;
       const card = typeof id === "string" ? book.byId(id) : null;
-      if (!card || !sameGrant(db, card.event) || card.status !== "confirmed" || !access.content)
+      if (
+        s.browser ||
+        !card ||
+        !sameGrant(db, card.event) ||
+        card.status !== "confirmed" ||
+        !access.content
+      )
         return missing(c);
       const { verified: obj } = book.readCard(card, access.actor, null, false);
       if (!obj) return c.json({ error: "integrity_error" }, 503);
