@@ -60,18 +60,19 @@ export function vault(dir: string, config: Keys) {
     if (root(dir) !== identity || !/^[a-f0-9-]{36}$/.test(id)) throw Error("unsafe target");
     return join(dir, `artifact-${id}.enc`);
   }
-  type Purpose = "intent" | "result" | "object";
+  type Purpose = "intent" | "result" | "object" | "memory" | "usage";
+  type SealRef = Pick<Ref, "session" | "dot" | "event" | "id" | "effectKey" | "target" | "digest">;
   function secret(p: Purpose, id: string) {
     const pair = keys.versions[id];
     if (!pair || !Object.hasOwn(keys.versions, id)) throw Error("key unavailable");
     return Buffer.from(p === "object" ? pair.object : pair.ledger, "hex");
   }
-  function aad(p: Purpose, i: Ref, id: string) {
+  function aad(p: Purpose, i: SealRef, id: string) {
     return Buffer.from(
       JSON.stringify([1, id, p, i.session, i.dot, i.event, i.id, i.effectKey, i.target, i.digest]),
     );
   }
-  function seal(p: Purpose, i: Ref, data: string) {
+  function seal(p: Purpose, i: SealRef, data: string) {
     const id = keys.active;
     const nonce = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", secret(p, id), nonce);
@@ -85,7 +86,7 @@ export function vault(dir: string, config: Keys) {
       encrypted.toString("base64"),
     ]);
   }
-  function open(p: Purpose, i: Ref, s: string) {
+  function open(p: Purpose, i: SealRef, s: string) {
     const [v, id, n, t, b] = JSON.parse(s);
     if (
       v !== 1 ||

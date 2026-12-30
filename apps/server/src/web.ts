@@ -38,6 +38,7 @@ const html = `<!doctype html>
 </section>
 <section id="board" hidden>
 <div class="heading"><div><small>工作台 / 私聊</small><h1>我的委托</h1></div><button id="new" class="primary">＋ 新建委托</button></div>
+<div id="memory" hidden><div class="actions"><button id="workspace">工作区记忆</button><button id="personal">个人记忆</button><button id="clearMemory">收起</button></div><article id="notes" hidden></article></div>
 <div id="filters"><button data-filter="all">全部</button><button data-filter="pending">等我处理</button><button data-filter="active">进行中</button><button data-filter="closed">已结束</button></div>
 <div id="layout"><div id="list"></div><article id="details"></article></div>
 </section></main>
@@ -55,6 +56,7 @@ const html = `<!doctype html>
 <label>执行次数上限<input type="number" id="runs" value="10" min="1" max="10000" required></label></div>
 <div hidden id="multi"><label>下期间隔（秒）<input type="number" id="interval" min="1" value="3600" required></label>
 <label class="check" id="between"><input id="confirm" type="checkbox">每次确认进度后再安排下一期</label></div>
+<label id="recallLabel" hidden class="check"><input id="recall" type="checkbox">跟进时使用已授权的记忆</label>
 <div hidden id="private"><label class="check"><input id="save" type="checkbox">末期经审批后保存私有文本</label>
 <label hidden id="textLabel">仅输入合成文本<textarea id="text" rows="3"></textarea></label></div>
 <p id="validation" role="alert"></p><button class="primary">创建委托</button></form></dialog>

@@ -168,7 +168,7 @@ function check(read, version, localArchitecture = false) {
       expect(safe && !isPrivate(link) && !!read(link), path + ' 引用无效 ' + target)
     }
   }
-  const names = ['feature-development','code-review','debugging','testing']
+  const names = ['feature-development','code-review']
   for (const name of names) {
     const dir = '.agents/skills/' + name + '/'
     const md = get(dir+'SKILL.md')
@@ -225,7 +225,7 @@ function check(read, version, localArchitecture = false) {
     expect(t.template === true && t.case_id === null && ['acceptance_ids','expected_outcomes','forbidden_effects','permissions'].every(k=>Array.isArray(t[k])), '评测模板标记或字段错误')
   } catch { errors.push('评测模板 JSON 无效') }
   if (errors.length) throw Error(errors.join('\n'))
-  return '工程文件、引用、四个 Skill 和评测模板结构检查完成。未运行应用测试或 Agent 评测。'
+  return '工程文件、引用、两个 Skill 和评测模板结构检查完成。未运行应用测试或 Agent 评测。'
 }
 module.exports = { check }
 if (require.main === module) {

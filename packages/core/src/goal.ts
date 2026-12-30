@@ -21,7 +21,7 @@ export type LegacyGoal = {
   key: string;
   objective: string;
   count: number;
-  result: "record" | "private_text";
+  result: "record" | "private_text" | "memory";
   firstDueAt: number | null;
   intervalMs: number;
   confirmBetween: boolean;
@@ -68,19 +68,9 @@ export function canAct(state: State, action: Action["action"]) {
       return false;
   }
 }
-export function flatJson(raw: string) {
-  const value = JSON.parse(raw);
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    Object.values(value).some((x) => typeof x === "object") ||
-    Array.from(raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:/g)).length !== Object.keys(value).length
-  )
-    throw Error("invalid fields");
-  return value;
-}
-export function parseGoal(raw: string, allowWrite: boolean): LegacyGoal | null {
+import { flatJson } from "./json.js";
+export { flatJson };
+export function parseGoal(raw: string, allowWrite: boolean, memory = false): LegacyGoal | null {
   try {
     const data = flatJson(raw);
     const {
@@ -104,7 +94,7 @@ export function parseGoal(raw: string, allowWrite: boolean): LegacyGoal | null {
       !fits(Number.MAX_SAFE_INTEGER, 0, intervalMs) ||
       (count === 1 ? Object.hasOwn(data, "intervalMs") || confirmBetween : intervalMs === 0) ||
       (firstDueAt !== null && addTime(firstDueAt, duration) === null) ||
-      (result !== "record" && result !== "private_text") ||
+      (result !== "record" && result !== "private_text" && !(memory && result === "memory")) ||
       (result === "private_text" ? !allowWrite : Object.hasOwn(data, "text"))
     )
       return null;
@@ -183,7 +173,7 @@ export function privateStep(p: Progress) {
   return p.spec.result === "private_text" && p.ordinal === p.spec.count;
 }
 export function answerFor(p: Progress, digest: string) {
-  if (p.spec.result !== "record" && p.spec.result !== "private_text")
+  if (p.spec.result !== "memory" && p.spec.result !== "record" && p.spec.result !== "private_text")
     throw Error("browser evidence required");
   return JSON.stringify([
     1,
@@ -198,6 +188,7 @@ export function answerFor(p: Progress, digest: string) {
   ]);
 }
 export function summary(spec: GoalSpec) {
+  if (spec.result === "memory") return `已生成 ${spec.count} 期记忆跟进记录。`;
   if (spec.result !== "record" && spec.result !== "private_text")
     throw Error("browser evidence required");
   return (

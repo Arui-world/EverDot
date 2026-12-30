@@ -16,6 +16,7 @@ export type Execution = {
   keepPreview?: () => boolean;
   browserInput?: (projection: string) => void;
   // Offline evaluation only. Capture admitted inputs without persisting content.
+  memoryInput?: (block: string) => void;
   goalInputDigests?: string[];
 };
 
@@ -37,6 +38,7 @@ export function attempts(store: Store, job: Claim, check: () => void, interrupt:
   }
   function begin(limit: number) {
     return audit(() => {
+      if (store.memory?.lostAuthority(job.id)) return null;
       const now = Date.now();
       const used = db.prepare("SELECT count(*) n FROM attempt WHERE event=?").get(job.id)
         ?.n as number;

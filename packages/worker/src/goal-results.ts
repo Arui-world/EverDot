@@ -23,6 +23,11 @@ import {
   type GoalRow,
 } from "./goals.js";
 
+function inputProof(store: Store, p: Progress, event: string, input: string) {
+  if (p.spec.result !== "memory") return hash(input);
+  if (!store.memory) throw new GoalEvidenceConflict("memory unavailable");
+  return store.memory.checked(event, input);
+}
 export function records(store: Store, id: string) {
   return store.db
     .prepare(`SELECT s.*,e.input,e.created,e.submission,e.task,e.state AS eventState,r.digest AS requestDigest, r.receipt AS response FROM goal_step s JOIN event e ON e.id=s.event
@@ -100,8 +105,47 @@ export function prepareDelivery(store: Store, event: string) {
   if (g) return prepareEvidence(store, g);
 }
 
-function checkedManifest(store: Store, g: GoalRow, expected: number, evidence?: Evidence) {
-  const rows = records(store, g.id);
+// Read original Pi files outside the control transaction. Inside it, validate
+// the same settled steps, model receipts, version and authority as delivery.
+export function prepareMemorySources(store: Store, events: string[]) {
+  const lookup = store.db.prepare(`SELECT g.* FROM goal g JOIN goal_step s ON s.goal=g.id
+    WHERE s.event=?`);
+  const prepared = new Map<string, Evidence | undefined>();
+  for (const event of events) {
+    const g = lookup.get(event) as GoalRow | undefined;
+    if (!g) continue;
+    if (!sameGrant(store.db, event)) return () => false;
+    if (!prepared.has(g.id)) prepared.set(g.id, prepareEvidence(store, g));
+  }
+  return () => {
+    if (!store.db.isTransaction) throw Error("missing source transaction");
+    for (const [id, evidence] of prepared) {
+      const g = getGoal(store.db, id);
+      if (!g || !evidence) return false;
+      const rows = records(store, id);
+      if (
+        !rows.length ||
+        !sameGrant(store.db, String(rows[0]?.event)) ||
+        rows.some((r) => r.eventState !== "done")
+      )
+        return false;
+      try {
+        checkedManifest(store, g, rows.length, evidence, rows);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+}
+
+function checkedManifest(
+  store: Store,
+  g: GoalRow,
+  expected: number,
+  evidence?: Evidence,
+  rows = records(store, g.id),
+) {
   if (
     !evidence ||
     evidence.revision !== g.revision ||
@@ -132,7 +176,7 @@ export function manifest(
   for (const [index, s] of items.entries()) {
     const p: Progress = { id: g.id, spec, ordinal: index + 1, previous, confirmation };
     const input = contextFor(p),
-      text = answerFor(p, hash(input));
+      text = answerFor(p, inputProof(store, p, String(s.event), input));
     const digest = proof(
       p,
       String(s.event),
@@ -221,7 +265,9 @@ export function finishGoal(
     !p ||
     !db.isTransaction ||
     job.input !== contextFor(p) ||
-    (store.browser ? !browser?.previous : text !== answerFor(p, hash(job.input)))
+    (store.browser
+      ? !browser?.previous
+      : text !== answerFor(p, inputProof(store, p, job.id, job.input)))
   )
     throw new GoalEvidenceConflict("invalid completion");
   observe(db, now);
@@ -295,11 +341,11 @@ export function deliveryAllowed(store: Store, event: string, evidence?: Evidence
       `SELECT s.goal,d.goal AS destination,d.authority,d.manifest,d.digest,o.answer FROM goal_step s LEFT JOIN goal_delivery d ON d.event=s.event JOIN outbox o ON o.event=s.event WHERE s.event=?`,
     )
     .get(event);
-  if (!d) return true;
+  if (!d && !store.memory?.lostAuthority(event)) return true;
   let reason = "blocked_authority";
   try {
-    const g = getGoal(db, String(d.goal));
-    if (g && g.authority === d.authority && sameGrant(db, event)) {
+    const g = d && getGoal(db, String(d.goal));
+    if (d && g && g.authority === d.authority && sameGrant(db, event)) {
       reason = "blocked_integrity";
       const spec = JSON.parse(g.spec) as GoalSpec;
       const list = checkedManifest(store, g, spec.count, evidence);

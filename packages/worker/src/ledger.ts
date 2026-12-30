@@ -1,3 +1,5 @@
+import type { Memory } from "../../memory/src/store.js";
+import { memoryPolicy } from "../../core/src/memory.js";
 import { browserPolicy } from "../../core/src/browser.js";
 import { browserTool } from "../../core/src/approval.js";
 import { approvedForm, terminal, permitFor, type SiteBinding } from "./browser-approval.js";
@@ -45,8 +47,10 @@ export function ledger(
   session: string,
   objects: Vault,
   site?: SiteBinding,
+  memory?: Memory,
 ) {
-  const mode = site ? browserPolicy : policy;
+  if (memory && site) throw Error("mixed policies");
+  const mode = memory ? memoryPolicy : site ? browserPolicy : policy;
   const binding = db
     .prepare("SELECT principal,dot,chat FROM binding WHERE id=1 AND session=?")
     .get(session) as { principal: string; dot: string; chat: string };
@@ -96,7 +100,7 @@ export function ledger(
     const value = objects.open("intent", i, i.secret);
     const raw = JSON.parse(value);
     const content = originalText({ text: raw.at(-4) });
-    if (hash(value) !== i.digest || value !== snapshot(i, content, !!site))
+    if (hash(value) !== i.digest || value !== snapshot(i, content, !!site, !!memory))
       throw Error("intent changed");
     return content;
   }
@@ -127,6 +131,7 @@ export function ledger(
     return i;
   }
   function propose(job: Claim, c: Source, check: () => void) {
+    const verified = memory?.prepareCheck(job.id);
     return write(() => {
       check();
       const now = clock();
@@ -136,6 +141,7 @@ export function ledger(
           c.submission
       )
         throw Error("submission mismatch");
+      if (memory && (!memory.matches(job.id, c.text) || c.text !== job.input)) return null;
       if (site && (!job.goal || c.text !== approvedForm(db, job.id))) return null;
       const existing = byEvent(c.event);
       if (existing) {
@@ -180,7 +186,7 @@ export function ledger(
         authority: authority(),
         session,
       };
-      const encoded = snapshot(i, originalText({ text: value }), !!site);
+      const encoded = snapshot(i, originalText({ text: value }), !!site, !!memory);
       const digest = hash(encoded);
       const secret = objects.seal("intent", { ...i, digest }, encoded);
       db.prepare(`INSERT INTO intent(id,event,origin,session,principal,dot,chat,authority,submission,task,assistant,call,target,effectKey,created,expires,digest,secret)
@@ -204,8 +210,12 @@ export function ledger(
         digest,
         secret,
       );
-      db.prepare("INSERT INTO approval(id,state) VALUES(?,'pending')").run(i.id);
-      audit(job.id, job.run, "runtime", "proposed");
+      const stale = memory && !memory.inspect(job.id, now, verified);
+      db.prepare("INSERT INTO approval(id,state) VALUES(?,?)").run(
+        i.id,
+        stale ? "invalidated" : "pending",
+      );
+      audit(job.id, job.run, "runtime", stale ? "stale_memory_change" : "proposed");
       check();
       return byId(i.id);
     });
@@ -241,6 +251,8 @@ export function ledger(
           )
           .get(i.event, now)
       )
+        return false;
+      if (memory && d.action === "approve" && memory.inspect(i.event, now)?.reference !== text(i))
         return false;
       const next = decide(i.state, d.action);
       if (
@@ -279,7 +291,8 @@ export function ledger(
     const latest = byId(id);
     return { action: d.action, state: latest?.state, revision: latest?.revision, duplicate: false };
   }
-  function claim(job: Claim, c: Source, check: () => void) {
+  function claim(job: Claim, c: Source, check: () => void, barrier?: (point: string) => void) {
+    const verified = memory?.prepareCheck(job.id);
     return write(() => {
       check();
       const now = clock(),
@@ -290,6 +303,20 @@ export function ledger(
       if (!db.prepare("SELECT 1 FROM event WHERE id=? AND submission=?").get(job.id, c.submission))
         return null;
       const i = expire(existing, now);
+      if (memory && !memory.matches(job.id, c.text)) return null;
+      if (
+        memory &&
+        i.state === "approved" &&
+        i.status === "ready" &&
+        !memory.inspect(job.id, now, verified)
+      ) {
+        db.prepare("UPDATE approval SET state='invalidated',revision=revision+1 WHERE id=?").run(
+          i.id,
+        );
+        db.prepare("UPDATE effect SET status='closed',version=version+1 WHERE id=?").run(i.id);
+        audit(job.id, job.run, "runtime", "stale_memory_change");
+        return null;
+      }
       const rule = recovery("L1", i.status ?? "");
       if (rule === "reuse") {
         verify(i);
@@ -329,6 +356,25 @@ export function ledger(
       check();
       const observed = clock();
       if (!live(db, job, observed) || observed >= i.expires) throw Error("approval expired");
+      if (memory) {
+        if (!verified) throw Error("missing memory check");
+        barrier?.("memory_claim");
+        const receipt = memory.apply(job.id, i.effectKey, observed, verified);
+        const result = objects.seal("result", i, receipt);
+        if (
+          db
+            .prepare(
+              "UPDATE effect SET status='confirmed',result=?,version=version+1 WHERE id=? AND status='inflight'",
+            )
+            .run(result, i.id).changes !== 1
+        )
+          throw Error("memory effect conflict");
+        audit(job.id, job.run, "runtime", "memory_confirmed");
+        barrier?.("memory_effect");
+        check();
+        if (clock() >= i.expires) throw Error("expired");
+        return { card: i, reused: true as const };
+      }
       return { card: i, reused: false as const, observed };
     });
   }
@@ -397,6 +443,18 @@ export function ledger(
     return p;
   }
   function verify(i: Card) {
+    if (memory) {
+      const receipt = memory.receipt(i.event, i.effectKey);
+      const value = text(i);
+      if (
+        !memory.matches(i.event, value) ||
+        i.status !== "confirmed" ||
+        !i.result ||
+        objects.open("result", i, i.result) !== receipt
+      )
+        throw Error("memory receipt mismatch");
+      return { text: value, proof: { bytes: bytes(receipt) } };
+    }
     if (site) {
       const content = text(i),
         proof = terminal(db, site, i, content);
@@ -469,7 +527,11 @@ export function ledger(
   }
   function invoke(job: Claim, c: Source, check: () => void, barrier?: (point: string) => void) {
     if (site) return "blocked";
-    const entry = claim(job, c, check);
+    const entry = claim(job, c, check, barrier);
+    if (memory) {
+      if (entry) barrier?.("memory_committed");
+      return entry ? "confirmed" : "blocked";
+    }
     if (!entry) return "blocked";
     if (entry.reused) return "confirmed";
     const i = entry.card;
@@ -510,6 +572,8 @@ export function ledger(
     return status;
   }
   function reconcile(startup = false) {
+    if (memory)
+      return !db.prepare("SELECT 1 FROM effect WHERE status IN ('inflight','unknown')").get();
     const candidates = db
       .prepare(`SELECT id FROM effect WHERE claimed IS NOT NULL AND
    (status='inflight' OR (status='unknown' AND (checkRequested=1 OR ?)))`)
@@ -594,6 +658,7 @@ export function ledger(
   }
   return {
     browser: !!site,
+    memory,
     ready,
     expireReady(job: Claim, c: Source, check: () => void) {
       const { i, now } = browserApproval(job, c, check);
