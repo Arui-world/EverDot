@@ -114,8 +114,12 @@ P6 强杀矩阵按首轮五个故障点各 20/20，使用原本机 HTTP 样例�
 
 已有实例保留历史账本。旧卡缺少逐 Dot 额度快照，不能继续批准或派发。尚未派发的旧卡需重新提议，仍受余额限制。已有未决交付继续按原键对账。
 
+## 独立定向复审
+
+**APPROVE（仅 CR01–CR04）。** 独立核对 [31d71b0 → ff9c604](https://github.com/Arui-world/EverDot/compare/31d71b0...ff9c604) 的修复与直接影响，四项均关闭，未发现新的直接阻断。以 `ff9c604` 导出干净快照，离线按锁文件安装并重新构建，运行 `node --test --test-name-pattern "CR0[1-4]" tests/app/collaboration.test.mjs`：6/6 通过（CR01、CR02 各 1 项；CR03、CR04 各 2 项）。同一修复提交的 [Push CI #47](https://github.com/Arui-world/EverDot/actions/runs/52791744246) 和 [PR CI #48](https://github.com/Arui-world/EverDot/actions/runs/52791754937) 均通过。本轮不重复全量自检，不代表真实渠道通过或用户验收。
+
 ## 验收与交接
 
-本次统一交付覆盖 T01–T05 已获批本地范围。保留用户在任务清单中指定的统一交付方式，排除原有两份 Skill 相关文件、AGENTS.md、开发流程、路线图和评测说明的并行修改。原 [PR #8](https://github.com/Arui-world/EverDot/pull/8) 保持 Draft。未轮询 CI，首轮审查修复待定向复审，**P6 未验收**。
+本次统一交付覆盖 T01–T05 已获批本地范围。保留用户在任务清单中指定的统一交付方式，排除原有两份 Skill 相关文件、AGENTS.md、开发流程、路线图和评测说明的并行修改。原 [PR #8](https://github.com/Arui-world/EverDot/pull/8) 保持 Draft。首轮审查阻断已关闭；合并前仍须核实最终 PR 提交的 CI。**P6 未验收**。
 
-由用户在独立新会话发起定向复审，仅核对 CR01–CR04、对应修复和直接影响。真实 IM 联调按用户要求暂缓，账号、部署、测试群和对外发送须另行确认。未调用付费模型。[试用与回退](../../docs/p6-local.md) · [任务清单](tasks.md)
+真实 IM 联调仍为 0/3，按用户要求暂缓，账号、部署、测试群和对外发送须另行确认。未调用付费模型。[试用与回退](../../docs/p6-local.md) · [任务清单](tasks.md)
