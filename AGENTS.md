@@ -12,6 +12,8 @@
 ## 开发与交付
 
 - 按[风险分级](docs/development.md#分级开发流程)审查，不降级。新增或实质改变高风险业务或架构边界须独立规格审查。超范围先补规格，用户确认后实施。
-- 在授权范围内自主安排开发和自检。按[验证流程](docs/development.md#增量验证与阶段出口)运行 `node scripts/check.cjs`、`node --test tests/engineering.test.cjs` 及适用的构建、测试和评测。
+- 在授权范围内自主连续完成阶段开发和自检。按[验证流程](docs/development.md#增量验证与阶段出口)运行 `node scripts/check.cjs`、`node --test tests/engineering.test.cjs` 及适用的构建、测试和评测。
 - 开发者不得自行启动独立审查 Agent。交接后由用户在独立新会话启动 `$code-review` 及必要复审。阶段交付须独立 AICR，默认仅审最小必要模块及其直接影响。自检和 CI 均不能替代。
+- 必要的系统测试和评测默认获准使用系统已配置的模型 API Key，每项用户委托累计上限 5 元人民币，遵守[真实模型调用边界](docs/development.md#真实模型调用)。
+- 最终交付或一轮审查修复更新 PR 后默认回读交付信息即返回，不等待或轮询 CI。合并前核实最终提交的 CI 已通过。
 - 默认 Draft PR；授权范围（含原 Draft PR 的审查修复）见[交付流程](docs/development.md#从需求到合并)。未经明确授权不得建分支、提交、推送、创建或更新 PR、合并、部署或[修改规则与 Skill](docs/development.md#skill-持续改进)。
