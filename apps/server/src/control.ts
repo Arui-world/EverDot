@@ -87,6 +87,8 @@ export function openMemoryControl(config: Config, init = false) {
 }
 function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
   const { dir, token, principal, dot, chat } = config;
+  if (readdirSync(dir).includes(".collaboration-instance"))
+    throw Error("collaboration instance only");
   if (
     !dir ||
     ![principal, dot, chat].every(
