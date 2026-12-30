@@ -21,6 +21,16 @@ function isolate(db: DatabaseSync, session: string) {
   return { lock, base };
 }
 
+export async function withSessionLock<T>(db: DatabaseSync, session: string, run: () => Promise<T>) {
+  const host = isolate(db, session);
+  if (!host) return null;
+  try {
+    return await run();
+  } finally {
+    host.lock.close();
+  }
+}
+
 // Only the host mutex. No SDK storage, session handle or writer generation.
 export function isolatedCheck(db: DatabaseSync, session: string, check: () => void) {
   const host = isolate(db, session);

@@ -20,6 +20,43 @@ export function teamCommand(raw: string) {
   const valid = (text: unknown, max: number): text is string =>
     !!parseMessage({ key, text }) && new TextEncoder().encode(text as string).length <= max;
   switch (action) {
+    case "roomPolicy":
+      if (
+        exact("id", "setting") &&
+        uuid(id) &&
+        ["block", "allow", "mention", "automatic"].includes(data.setting)
+      )
+        return { ...base, action: "roomPolicy", id, setting: data.setting as string } as const;
+      break;
+    case "attach":
+    case "detach":
+      if (exact("id", "source") && uuid(id) && uuid(data.source))
+        return { ...base, action: action as "attach" | "detach", id, source: data.source } as const;
+      break;
+    case "inviteGuest":
+    case "removeGuest": {
+      const { platform, tenant, subject } = data;
+      if (
+        exact("id", "platform", "tenant", "subject") &&
+        uuid(id) &&
+        ["feishu", "telegram", "dingtalk"].includes(platform) &&
+        valid(tenant, 128) &&
+        valid(subject, 128)
+      )
+        return {
+          ...base,
+          action: action as "inviteGuest" | "removeGuest",
+          id,
+          platform: platform as string,
+          tenant,
+          subject,
+        } as const;
+      break;
+    }
+    case "configure":
+      if (exact("id", "name", "role") && uuid(id) && valid(name, 128) && valid(role, 1024))
+        return { ...base, action: "configure", id, name, role } as const;
+      break;
     case "createDot":
       if (exact("name", "role") && valid(name, 128) && valid(role, 1024))
         return { ...base, action: "createDot", name, role } as const;

@@ -1,14 +1,20 @@
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
+import { command } from "../../../packages/core/src/collaboration.js";
+import { Conflict } from "../../../packages/worker/src/collaboration.js";
 import { bodyLimit } from "hono/body-limit";
 import { teamCommand } from "../../../packages/core/src/team.js";
 import { openTeam, type TeamConfig } from "./team.js";
 
-export function teamApi(config: TeamConfig, init = false) {
+export function teamApi(config: TeamConfig, init = false, wake = () => {}) {
   const control = openTeam(config, init);
   const expected = Buffer.from(`Bearer ${config.token}`);
   const app = new Hono();
-  app.onError((_, c) => c.json({ error: "unavailable" }, 503));
+  app.onError((e, c) =>
+    e instanceof Conflict
+      ? c.json({ error: "conflict" }, 409)
+      : c.json({ error: "unavailable" }, 503),
+  );
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     c.header("X-Content-Type-Options", "nosniff");
@@ -35,13 +41,67 @@ export function teamApi(config: TeamConfig, init = false) {
     }),
   );
   app.get("/team.css", (c) => c.body(styles, 200, { "Content-Type": "text/css" }));
-  app.use("/team", async (c, next) => {
+  app.use("*", async (c, next) => {
     const raw = Buffer.from(c.req.header("authorization") ?? "");
     if (raw.length !== expected.length || !timingSafeEqual(raw, expected))
       return c.json({ error: "denied" }, 401);
     await next();
   });
+  app.get("/capability/:actor/:transport", (c) => {
+    const t = c.req.param("transport");
+    if (t !== "http" && t !== "sse") return c.json({ error: "disabled" }, 403);
+    return c.json({ snapshot: control.work.capability.card(c.req.param("actor"), t) });
+  });
+  app.post(
+    "/capability/:actor/:transport/:action",
+    bodyLimit({ maxSize: 16384, onError: (c) => c.json({ error: "too_large" }, 413) }),
+    async (c) => {
+      if (c.req.header("content-type") !== "application/json")
+        return c.json({ error: "invalid" }, 415);
+      const t = c.req.param("transport");
+      if (t !== "http" && t !== "sse") return c.json({ error: "disabled" }, 403);
+      const expected: unknown = await c.req.json();
+      if (typeof expected !== "string") return c.json({ error: "invalid" }, 400);
+      await control.work.capability.update(
+        c.req.param("actor"),
+        t,
+        c.req.param("action"),
+        expected,
+      );
+      return c.json({ ok: true });
+    },
+  );
   app.get("/team", (c) => c.json(control.read()));
+  app.get("/skill/:actor", (c) => c.json(control.work.capability.skill(c.req.param("actor"))));
+  app.post("/skill/:actor/:epoch/:mode", async (c) => {
+    const mode = c.req.param("mode");
+    if (c.req.header("content-type") !== "application/json" || !["on", "off"].includes(mode))
+      return c.json({ error: "invalid" }, 400);
+    control.work.capability.mount(c.req.param("actor"), c.req.param("epoch"), mode === "on");
+    return c.json({ ok: true });
+  });
+  app.get("/conversation/:room/:actor", (c) =>
+    c.json(control.work.show(c.req.param("room"), c.req.param("actor"))),
+  );
+  app.post(
+    "/conversation",
+    bodyLimit({ maxSize: 131072, onError: (c) => c.json({ error: "too_large" }, 413) }),
+    async (c) => {
+      if (c.req.header("content-type") !== "application/json")
+        return c.json({ error: "invalid" }, 415);
+      let change: ReturnType<typeof command>;
+      try {
+        change = command(
+          new TextDecoder("utf-8", { fatal: true }).decode(await c.req.arrayBuffer()),
+        );
+      } catch {
+        return c.json({ error: "invalid" }, 400);
+      }
+      const value = control.work.change(change);
+      wake();
+      return c.json(value, value.duplicate ? 200 : 202);
+    },
+  );
   app.post(
     "/team",
     bodyLimit({ maxSize: 16384, onError: (c) => c.json({ error: "too_large" }, 413) }),
@@ -88,6 +148,184 @@ function client() {
     b.onclick = action;
     parent.append(b);
   }
+  const panel = document.createElement("div");
+  section.append(panel);
+  type Dot = { id: string; name: string };
+  let selection = 0;
+  async function api(path: string, data?: unknown) {
+    const response = await fetch(path, {
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      method: data === undefined ? "GET" : "POST",
+      body: JSON.stringify(data),
+    });
+    if (!response.ok) throw Error();
+    return response.json();
+  }
+  function fail() {
+    get("status").textContent = "操作未确认，权限或版本可能已变化。请刷新团队后核对。";
+  }
+  function text(parent: HTMLElement, s: string) {
+    const p = document.createElement("p");
+    p.textContent = s;
+    p.style.whiteSpace = "pre-wrap";
+    parent.append(p);
+  }
+  async function capability(dot: Dot, transport: string) {
+    const route = `/capability/${dot.id}/${transport}`;
+    const ticket = ++selection;
+    const { snapshot } = await api(route);
+    const skill = await api(`/skill/${dot.id}`);
+    if (ticket !== selection) return;
+    panel.replaceChildren();
+    const card = JSON.parse(snapshot);
+    text(panel, `能力管理 · ${dot.name} · ${transport}`);
+    text(panel, `系统技能 · ${skill.description} 发送 /check 按需加载。`);
+    button(
+      panel,
+      skill.enabled ? "停用核对" : "启用核对",
+      () =>
+        void api(`/skill/${dot.id}/${skill.epoch}/${skill.enabled ? "off" : "on"}`, {})
+          .then(() => capability(dot, transport))
+          .catch(fail),
+    );
+    text(
+      panel,
+      "个人配置仅限本机受控样例。外部 CLI 默认关闭。首次同意仅允许启动与发现，每次调用另行批准。",
+    );
+    text(panel, JSON.stringify(JSON.parse(card.target), null, 2));
+    if (card.current) {
+      text(
+        panel,
+        `当前状态 ${card.current.state} · ${card.current.transport} · ${card.current.epoch}`,
+      );
+      if (card.current.manifest) text(panel, card.current.manifest);
+    }
+    function action(label: string, name: string) {
+      button(panel, label, () => {
+        if (ticket !== selection) return;
+        void api(`${route}/${name}`, snapshot)
+          .then(() => {
+            if (ticket === selection) return capability(dot, transport);
+          })
+          .catch(fail);
+      });
+    }
+    action("同意本次配置并发现清单", "consent");
+    if (card.current?.state === "discovered" && card.current.transport === transport)
+      action("确认上述工具清单", "confirm");
+    if (card.current && card.current.state !== "revoked") action("撤销当前授权", "revoke");
+    panel.scrollIntoView();
+  }
+  async function conversation(room: string, dot: Dot, members: Dot[], name: string) {
+    const ticket = ++selection;
+    const { goals, records } = await api(`/conversation/${room}/${dot.id}`);
+    if (ticket !== selection) return;
+    panel.replaceChildren();
+    const group = room !== dot.id;
+    text(panel, `${(group ? `群聊 · ${name} / ` : "私聊 · ") + dot.name} · ${dot.id.slice(0, 8)}`);
+    const refresh = () => conversation(room, dot, members, name);
+    button(panel, "刷新会话", () => void refresh().catch(fail));
+    const entry = document.createElement("textarea");
+    entry.placeholder = group ? "以属主身份向当前群成员发布原始观测" : "发送私聊消息";
+    entry.rows = 3;
+    entry.style.width = "100%";
+    const cap = document.createElement("input");
+    cap.type = "number";
+    cap.min = "0";
+    cap.max = "10000";
+    cap.value = "0";
+    panel.append(entry, "本次委托的写提议上限（每个 Dot 受同一总额限制）", cap);
+    let submitting = false;
+    async function submit(body: Record<string, unknown>) {
+      if (ticket !== selection || submitting) return;
+      submitting = true;
+      try {
+        await api("/conversation", { ...body, key: crypto.randomUUID() });
+        if (ticket === selection) await refresh();
+      } catch {
+        fail();
+      }
+    }
+    button(
+      panel,
+      group ? "发布到当前群并指派" : "发送",
+      () =>
+        void submit({
+          action: "send",
+          version,
+          actor: dot.id,
+          room,
+          text: entry.value,
+          cap: Number(cap.value),
+        }),
+    );
+    for (const p of records) {
+      const label =
+        p.kind === "judgment" ? "判断" : p.kind === "excerpt" ? "已授权片段" : "原始观测";
+      text(panel, `${label} · ${p.actor.slice(0, 8)} · ${p.id}\n${p.text}`);
+    }
+    for (const g of goals.reverse()) {
+      const row = document.createElement("article");
+      panel.append(row);
+      text(
+        row,
+        `委托 ${g.id.slice(0, 8)} · ${g.actor.slice(0, 8)} · ${g.state} ｜ 步骤 ${g.steps}/12 ｜ 已用提议 ${g.spent}/${g.cap} ｜ 认领截止 ${new Date(g.claimUntil).toLocaleTimeString()}`,
+      );
+      const detail = document.createElement("details");
+      row.append(detail);
+      const title = document.createElement("summary");
+      title.textContent = "团队动态与交接凭证";
+      detail.append(title);
+      for (const event of g.events)
+        text(detail, `${event.action} · ${event.actor}\n${event.payload}`);
+      if (g.delivery) text(row, `交付 ${g.delivery.state}`);
+      if (["cancelled", "done", "unknown"].includes(g.state)) continue;
+      const act = (action: string, args = {}) =>
+        void submit({ goal: g.id, version: g.version, action, ...args });
+      if (group && g.state !== "paused") {
+        for (const next of members) {
+          const expired = Date.now() >= g.claimUntil;
+          if (!expired && g.actor === next.id) continue;
+          button(
+            row,
+            `${(expired ? "接手 " : "交给 ") + next.name} · ${next.id.slice(0, 8)}`,
+            () => {
+              const reason = prompt("交接原因（群内可见）");
+              if (reason) act(expired ? "take" : "assign", { actor: next.id, text: reason });
+            },
+          );
+        }
+      }
+      if (g.actor !== dot.id) continue;
+      if (g.state === "offered") button(row, "确认接手", () => act("accept"));
+      else if (g.state === "paused") button(row, "继续", () => act("resume"));
+      else button(row, "暂停", () => act("pause"));
+      if (g.state === "answered") {
+        if (group)
+          button(row, "重新授权原始片段", () => {
+            const source = prompt("原始观测完整编号");
+            const value = prompt("仅发布选定的原文片段给当前群成员");
+            if (source && value && confirm(`确认发布到当前群？\n${value}`))
+              act("publish", { source, text: value });
+          });
+        if (g.spent < g.cap)
+          for (const tool of g.im ? ["reply", "inspect", "record"] : ["inspect", "record"])
+            button(row, `提议 ${tool}`, () => {
+              const value = prompt(
+                tool === "reply" ? "输入原渠道回复的精确内容" : "输入本机 MCP 样例参数",
+              );
+              if (value) act("propose", { tool, text: value });
+            });
+      }
+      if (g.card) {
+        text(row, `精确批准内容\n${g.card.body}\n${g.card.digest}`);
+        button(row, "批准上述精确内容", () => act("approve", { digest: g.card.digest }));
+        button(row, "拒绝", () => act("reject", { digest: g.card.digest }));
+      }
+      button(row, "取消委托", () => act("cancel"));
+    }
+    panel.scrollIntoView();
+  }
   async function update(change?: Record<string, string>) {
     if (busy) return;
     busy = true;
@@ -107,10 +345,14 @@ function client() {
       const state = (await response.json()) as {
         version: number;
         dots: { id: string; name: string; role: string; enabled: number }[];
-        groups: { id: string; name: string }[];
+        groups: { id: string; name: string; tools: number; mention: number | null }[];
+        references: { room: string; source: string }[];
+        guests: { room: string; platform: string; tenant: string; subject: string }[];
         members: { room: string; dot: string }[];
       };
       version = state.version;
+      selection++;
+      panel.replaceChildren();
       login.hidden = true;
       section.hidden = false;
       get("dots").replaceChildren();
@@ -123,7 +365,17 @@ function client() {
           d.id.slice(0, 8) +
           " ｜ " +
           d.role +
-          (d.enabled ? " · 本地模型 · 未启用工具或连接" : " · 已停用");
+          (d.enabled ? " · 本地模型" : " · 已停用");
+        if (d.enabled) {
+          button(row, "编辑", () => {
+            const name = prompt("Dot 名称", d.name);
+            const role = prompt("长期委托或角色", d.role);
+            if (name && role) void update({ action: "configure", id: d.id, name, role });
+          });
+          button(row, "私聊", () => void conversation(d.id, d, [], d.name).catch(fail));
+          for (const t of ["http", "sse"])
+            button(row, `能力 · ${t}`, () => void capability(d, t).catch(fail));
+        }
         if (d.enabled)
           button(row, "停用", () => {
             if (confirm("停用后会退出所有群，当前无法恢复。"))
@@ -136,12 +388,68 @@ function client() {
         row.textContent = `${g.name} · ${g.id.slice(0, 8)}`;
         for (const d of state.dots.filter((d) => d.enabled)) {
           const member = state.members.some((m) => m.room === g.id && m.dot === d.id);
+          if (member)
+            button(
+              row,
+              `@${d.name} · ${d.id.slice(0, 8)}`,
+              () =>
+                void conversation(
+                  g.id,
+                  d,
+                  state.dots.filter((v) =>
+                    state.members.some((m) => m.room === g.id && m.dot === v.id),
+                  ),
+                  g.name,
+                ).catch(fail),
+            );
           button(
             row,
             `${(member ? "移除 " : "邀请 ") + d.name} · ${d.id.slice(0, 8)}`,
             () => void update({ action: member ? "remove" : "join", id: g.id, dot: d.id }),
           );
         }
+        button(row, "邀请只读成员", () => {
+          const platform = prompt("渠道 feishu / telegram / dingtalk");
+          const tenant = prompt("租户标识");
+          const subject = prompt("渠道成员标识，仅使用合成值");
+          if (platform && tenant && subject)
+            void update({ action: "inviteGuest", id: g.id, platform, tenant, subject });
+        });
+        for (const guest of state.guests.filter((v) => v.room === g.id)) {
+          const { platform, tenant, subject } = guest;
+          button(
+            row,
+            `移除 ${platform} / ${tenant} / ${subject}`,
+            () => void update({ action: "removeGuest", id: g.id, platform, tenant, subject }),
+          );
+        }
+        button(
+          row,
+          g.tools ? "停用群工具" : "允许已授权的群工具",
+          () =>
+            void update({ action: "roomPolicy", id: g.id, setting: g.tools ? "block" : "allow" }),
+        );
+        if (g.mention !== null)
+          button(
+            row,
+            g.mention ? "允许默认 Dot 自动回复" : "仅响应 @",
+            () =>
+              void update({
+                action: "roomPolicy",
+                id: g.id,
+                setting: g.mention ? "automatic" : "mention",
+              }),
+          );
+        button(row, "添加已发布资料引用", () => {
+          const source = prompt("输入本群当前可见的原始观测或已授权片段编号");
+          if (source) void update({ action: "attach", id: g.id, source });
+        });
+        for (const ref of state.references.filter((v) => v.room === g.id))
+          button(
+            row,
+            `移除引用 ${ref.source}`,
+            () => void update({ action: "detach", id: g.id, source: ref.source }),
+          );
         get("groups").append(row);
       }
       if (change && (change.action === "createDot" || change.action === "createGroup"))

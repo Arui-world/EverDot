@@ -5,6 +5,7 @@ import { startWorker } from "../../../packages/worker/src/pump.js";
 import { openBrowserControl } from "./control.js";
 import { createApi } from "./api.js";
 import { teamApi } from "./team-web.js";
+import { scanner } from "../../../packages/worker/src/inbox.js";
 import { reconcileExisting } from "./reconcile.js";
 
 function main() {
@@ -68,14 +69,14 @@ function main() {
   )
     throw Error("invalid configuration");
   if (mode === "collaboration" || mode === "collaboration-init") {
-    const { control, app } = teamApi({ dir, token, keys }, mode === "collaboration-init");
-    if (mode === "collaboration-init") return control.db.close();
-    return listen(
-      app.fetch,
-      port,
-      () => Promise.resolve(),
-      () => control.db.close(),
+    const { control, app } = teamApi({ dir, token, keys }, mode === "collaboration-init", () =>
+      pump.wake(),
     );
+    if (mode === "collaboration-init") return control.db.close();
+    const pump = scanner(async () => {
+      if ((await control.work.dispatch()) || (await control.work.run())) pump.wake();
+    });
+    return listen(app.fetch, port, pump.stop, () => control.db.close());
   }
   const { control, app } = createApi(
     { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys, auditor },
