@@ -24,9 +24,30 @@ export function teamCommand(raw: string) {
       if (
         exact("id", "setting") &&
         uuid(id) &&
-        ["block", "allow", "mention", "automatic"].includes(data.setting)
+        (data.setting === "block" || data.setting === "allow")
       )
-        return { ...base, action: "roomPolicy", id, setting: data.setting as string } as const;
+        return {
+          ...base,
+          action: "roomPolicy",
+          id,
+          setting: data.setting as "block" | "allow",
+        } as const;
+      if (
+        exact("id", "setting", "generation", "epoch") &&
+        uuid(id) &&
+        uuid(data.epoch) &&
+        Number.isSafeInteger(data.generation) &&
+        data.generation > 0 &&
+        (data.setting === "mention" || data.setting === "automatic")
+      )
+        return {
+          ...base,
+          action: "roomPolicy",
+          id,
+          setting: data.setting as "mention" | "automatic",
+          generation: data.generation as number,
+          epoch: data.epoch,
+        } as const;
       break;
     case "attach":
     case "detach":

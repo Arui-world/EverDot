@@ -120,6 +120,35 @@ export function collaboration(
       actor,
     );
   }
+  function freezeLimits(
+    room: string,
+    actor: string,
+    cap: number,
+    requested: Record<string, number>,
+  ) {
+    const members =
+      room === actor
+        ? [actor]
+        : db
+            .prepare("SELECT dot FROM membership WHERE room=? AND removed IS NULL")
+            .all(room)
+            .map((r) => String(r.dot));
+    const limits: Record<string, number> = Object.fromEntries(
+      members.map((id) => [id, room === actor ? cap : 0]),
+    );
+    for (const [id, limit] of Object.entries(requested)) {
+      requireState(
+        Object.hasOwn(limits, id) && Number.isSafeInteger(limit) && limit >= 0 && limit <= cap,
+      );
+      limits[id] = limit;
+    }
+    return limits;
+  }
+  function allowance(goal: string, actor: string) {
+    return db
+      .prepare("SELECT cap AS actorCap,spent AS actorSpent FROM allowance WHERE goal=? AND actor=?")
+      .get(goal, actor);
+  }
   function show(room: string, actor: string) {
     return write(() => {
       teamVersion();
@@ -143,6 +172,7 @@ export function collaboration(
           steps: w.steps,
           spent: w.spent,
           cap: w.cap,
+          ...allowance(w.id, w.actor),
           im: !!origin(w.id),
           events: db
             .prepare("SELECT action,actor,at,payload FROM work_event WHERE goal=? ORDER BY seq")
@@ -199,11 +229,13 @@ export function collaboration(
         c.cap,
         now,
       );
-      db.prepare("INSERT INTO allowance(goal,actor,cap) VALUES(?,?,?)").run(id, c.actor, c.cap);
+      const limits = freezeLimits(c.room, c.actor, c.cap, c.limits ?? {});
+      const insert = db.prepare("INSERT INTO allowance(goal,actor,cap) VALUES(?,?,?)");
+      for (const [actor, cap] of Object.entries(limits)) insert.run(id, actor, cap);
       const w = get(id);
       requireState(w);
       append(w, event, "observation", c.text);
-      details = { cap: c.cap, epoch: a.epoch, source: event };
+      details = { cap: c.cap, limits, epoch: a.epoch, source: event };
     } else {
       const w = get(id);
       requireState(
@@ -236,6 +268,7 @@ export function collaboration(
           requireState(
             w.room !== w.actor &&
               state !== "paused" &&
+              (state !== "unclaimed" || c.action === "take") &&
               state !== "unknown" &&
               (c.action === "take" ? now >= until : now < until && actor !== c.actor),
           );
@@ -250,7 +283,7 @@ export function collaboration(
           requireState(evidence.length);
           db.prepare(
             "INSERT INTO allowance(goal,actor,cap) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-          ).run(id, c.actor, w.cap);
+          ).run(id, c.actor, 0);
           details = {
             from: actor,
             to: c.actor,
@@ -298,9 +331,15 @@ export function collaboration(
                 handoff.evidence.every((id: string) => visible.has(id)),
             );
           }
-          requireState(
-            now < until && state === (c.action === "accept" ? "offered" : "paused") && w.steps < 12,
-          );
+          requireState(state === (c.action === "accept" ? "offered" : "paused") && w.steps < 12);
+          if (now >= until) {
+            requireState(c.action === "resume");
+            if (w.room !== actor) {
+              state = "unclaimed";
+              break;
+            }
+            until = Math.min(now + 300000, w.deadline);
+          }
           state = "ready";
           break;
         case "pause":
@@ -321,6 +360,12 @@ export function collaboration(
               ? { target: link && routes.preview(String(link.message), c.text), epoch: link?.epoch }
               : capability.active(actor);
           requireState(active.target && active.epoch);
+          const charged = db
+            .prepare(
+              "UPDATE allowance SET spent=spent+1 WHERE goal=? AND actor=? AND spent<cap RETURNING cap AS actorCap,spent AS actorSpent",
+            )
+            .get(id, actor);
+          requireState(charged);
           const body = JSON.stringify({
             id,
             event,
@@ -331,6 +376,7 @@ export function collaboration(
             generation: w.generation,
             cap: w.cap,
             spent: w.spent + 1,
+            ...charged,
             expires,
             target: active.target,
             authorization: active.epoch,
@@ -342,11 +388,6 @@ export function collaboration(
             tool: c.tool,
             text: c.text,
           });
-          requireState(
-            db
-              .prepare("UPDATE allowance SET spent=spent+1 WHERE goal=? AND actor=? AND spent<cap")
-              .run(id, actor).changes === 1,
-          );
           db.prepare("UPDATE work SET spent=spent+1 WHERE id=?").run(id);
           db.prepare("INSERT INTO proposal VALUES(?,?,?,?,?,?,'pending')").run(
             event,
@@ -373,6 +414,12 @@ export function collaboration(
             requireState(
               toolScope(w.room).enabled && body.roomPolicy === toolScope(w.room).version,
             );
+          if (c.action === "approve") {
+            const quota = allowance(id, actor);
+            requireState(
+              quota && body.actorCap === quota.actorCap && body.actorSpent === quota.actorSpent,
+            );
+          }
           if (c.action === "approve" && body.tool !== "reply")
             requireState(capability.active(actor).epoch === body.authorization);
           requireState(
@@ -497,9 +544,18 @@ export function collaboration(
           ).run(w.writer, w.id, w.actor, w.revision, hash(actual));
           if (projection.text === "/check") {
             if (!projection.skill.detail) return "未启用证据核对能力";
-            const pair = projection.items
-              .filter((i) => i.kind !== "judgment" && i.text !== "/check")
-              .slice(-2);
+            // Resolve provenance locally. An excerpt must not expose its hidden source ID.
+            const lookup = db.prepare("SELECT origin FROM transcript WHERE id=?");
+            const origins = new Set<string>();
+            const pair = [];
+            for (const item of projection.items.slice().reverse()) {
+              if (item.kind === "judgment" || item.text === "/check") continue;
+              const origin = item.kind === "excerpt" ? lookup.get(item.id)?.origin : item.id;
+              if (typeof origin !== "string" || origins.has(origin)) continue;
+              origins.add(origin);
+              pair.unshift(item);
+              if (pair.length === 2) break;
+            }
             if (!pair[0] || !pair[1]) return "缺少两份原始观测";
             return JSON.stringify(
               compare(
@@ -556,6 +612,7 @@ export function collaboration(
       .prepare("SELECT * FROM proposal WHERE goal=? AND actor=? AND state='approve' AND expires>?")
       .get(w.id, w.actor, now);
     requireState(p);
+    const quota = allowance(w.id, w.actor);
     const raw = reveal(w, p),
       body = JSON.parse(raw);
     const link = origin(w.id);
@@ -583,6 +640,9 @@ export function collaboration(
         body.event === p.id &&
         body.spent === w.spent &&
         body.expires === p.expires &&
+        quota &&
+        body.actorCap === quota.actorCap &&
+        body.actorSpent === quota.actorSpent &&
         body.cap === w.cap,
     );
     return { c, body, digest: String(p.digest), event: String(p.id) };
@@ -732,7 +792,16 @@ export function collaboration(
   // Only instantiated by trusted transport code. No raw webhook route.
   function channel<T>(verify: (raw: T) => VerifiedMessage | null) {
     const adapter = imAdapter(db, verify);
-    function bind(b: Binding, cap: number, code?: string) {
+    function changeAudience(room: string) {
+      if (db.prepare("UPDATE room SET generation=generation+1 WHERE id=?").run(room).changes)
+        db.exec("UPDATE installation SET revision=revision+1 WHERE id=1");
+    }
+    function bind(
+      b: Binding,
+      cap: number,
+      code?: string,
+      requested: Record<string, number> = { [b.actor]: cap },
+    ) {
       return write(() => {
         teamVersion();
         const a = access(b.workspace, b.actor);
@@ -757,9 +826,9 @@ export function collaboration(
                 .map((r) => String(r.subject))
             : [];
         requireState(!guests.includes(b.sender));
-        const epoch = adapter.bind({ ...b, guests }, code);
-        if (b.kind === "group")
-          db.prepare("UPDATE room SET generation=generation+1 WHERE id=?").run(b.workspace);
+        const config = { ...b, guests, limits: freezeLimits(b.workspace, b.actor, cap, requested) };
+        const epoch = adapter.bind(config, code);
+        if (b.kind === "group") changeAudience(b.workspace);
         db.prepare("INSERT INTO im_link VALUES(?,?,?,?,?,1)").run(
           epoch,
           b.workspace,
@@ -785,7 +854,8 @@ export function collaboration(
           actor = String(r.actor);
         requireState(access(room, actor)?.generation === r.generation);
         const { text, sender } = JSON.parse(String(r.body));
-        const owner = JSON.parse(String(r.config)).sender === sender;
+        const config = JSON.parse(String(r.config));
+        const owner = config.sender === sender;
         const receipt = apply({
           action: "send",
           version,
@@ -794,6 +864,7 @@ export function collaboration(
           key: message,
           text,
           cap: owner ? Number(r.cap) : 0,
+          limits: owner ? (config.limits ?? { [actor]: Number(r.cap) }) : {},
         });
         db.prepare("INSERT INTO im_goal VALUES(?,?,?)").run(receipt.id, message, String(r.epoch));
         return receipt.id;
@@ -803,9 +874,8 @@ export function collaboration(
       write(() => {
         teamVersion();
         adapter.unbind(epoch);
-        db.prepare(
-          "UPDATE room SET generation=generation+1 WHERE id IN (SELECT room FROM im_link WHERE epoch=? AND enabled=1)",
-        ).run(epoch);
+        const link = db.prepare("SELECT room FROM im_link WHERE epoch=? AND enabled=1").get(epoch);
+        if (link) changeAudience(String(link.room));
         db.prepare("UPDATE im_link SET enabled=0 WHERE epoch=?").run(epoch);
       });
     }

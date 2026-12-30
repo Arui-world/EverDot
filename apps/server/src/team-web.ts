@@ -232,12 +232,24 @@ function client(stdio: boolean) {
     entry.placeholder = group ? "以属主身份向当前群成员发布原始观测" : "发送私聊消息";
     entry.rows = 3;
     entry.style.width = "100%";
-    const cap = document.createElement("input");
-    cap.type = "number";
-    cap.min = "0";
-    cap.max = "10000";
-    cap.value = "0";
-    panel.append(entry, "本次委托的写提议上限（每个 Dot 受同一总额限制）", cap);
+    function quota(label: string) {
+      const cap = document.createElement("input");
+      cap.type = "number";
+      cap.min = "0";
+      cap.max = "10000";
+      cap.value = "0";
+      const field = document.createElement("label");
+      field.append(label, cap);
+      panel.append(field);
+      return cap;
+    }
+    panel.append(entry);
+    const cap = quota("本次委托写提议总额");
+    const limits = members.map((m) => ({
+      id: m.id,
+      input: quota(`${m.name} · ${m.id.slice(0, 8)} 上限`),
+    }));
+
     let submitting = false;
     async function submit(body: Record<string, unknown>) {
       if (ticket !== selection || submitting) return;
@@ -260,6 +272,9 @@ function client(stdio: boolean) {
           room,
           text: entry.value,
           cap: Number(cap.value),
+          limits: JSON.stringify(
+            Object.fromEntries(limits.map((m) => [m.id, Number(m.input.value)])),
+          ),
         }),
     );
     for (const p of records) {
@@ -272,7 +287,7 @@ function client(stdio: boolean) {
       panel.append(row);
       text(
         row,
-        `委托 ${g.id.slice(0, 8)} · ${g.actor.slice(0, 8)} · ${g.state} ｜ 步骤 ${g.steps}/12 ｜ 已用提议 ${g.spent}/${g.cap} ｜ 认领截止 ${new Date(g.claimUntil).toLocaleTimeString()}`,
+        `委托 ${g.id.slice(0, 8)} · ${g.actor.slice(0, 8)} · ${g.state} ｜ 步骤 ${g.steps}/12 ｜ 已用提议 ${g.spent}/${g.cap} ｜ 当前 Dot 已用 ${g.actorSpent}/${g.actorCap} ｜ 认领截止 ${new Date(g.claimUntil).toLocaleTimeString()}`,
       );
       const detail = document.createElement("details");
       row.append(detail);
@@ -287,7 +302,7 @@ function client(stdio: boolean) {
         void submit({ goal: g.id, version: g.version, action, ...args });
       if (group && g.state !== "paused") {
         for (const next of members) {
-          const expired = Date.now() >= g.claimUntil;
+          const expired = g.state === "unclaimed" || Date.now() >= g.claimUntil;
           if (!expired && g.actor === next.id) continue;
           button(
             row,
@@ -302,7 +317,7 @@ function client(stdio: boolean) {
       if (g.actor !== dot.id) continue;
       if (g.state === "offered") button(row, "确认接手", () => act("accept"));
       else if (g.state === "paused") button(row, "继续", () => act("resume"));
-      else button(row, "暂停", () => act("pause"));
+      else if (g.state !== "unclaimed") button(row, "暂停", () => act("pause"));
       if (g.state === "answered") {
         if (group)
           button(row, "重新授权原始片段", () => {
@@ -311,7 +326,7 @@ function client(stdio: boolean) {
             if (source && value && confirm(`确认发布到当前群？\n${value}`))
               act("publish", { source, text: value });
           });
-        if (g.spent < g.cap)
+        if (g.spent < g.cap && g.actorSpent < g.actorCap)
           for (const tool of g.im ? ["reply", "inspect", "record"] : ["inspect", "record"])
             button(row, `提议 ${tool}`, () => {
               const value = prompt(
@@ -329,7 +344,7 @@ function client(stdio: boolean) {
     }
     panel.scrollIntoView();
   }
-  async function update(change?: Record<string, string>) {
+  async function update(change?: Record<string, string | number | null>) {
     if (busy) return;
     busy = true;
     get("status").textContent = "";
@@ -348,7 +363,14 @@ function client(stdio: boolean) {
       const state = (await response.json()) as {
         version: number;
         dots: { id: string; name: string; role: string; enabled: number }[];
-        groups: { id: string; name: string; tools: number; mention: number | null }[];
+        groups: {
+          id: string;
+          name: string;
+          tools: number;
+          mention: number | null;
+          generation: number;
+          epoch: string | null;
+        }[];
         references: { room: string; source: string }[];
         guests: { room: string; platform: string; tenant: string; subject: string }[];
         members: { room: string; dot: string }[];
@@ -441,6 +463,8 @@ function client(stdio: boolean) {
                 action: "roomPolicy",
                 id: g.id,
                 setting: g.mention ? "automatic" : "mention",
+                generation: g.generation,
+                epoch: g.epoch,
               }),
           );
         button(row, "添加已发布资料引用", () => {

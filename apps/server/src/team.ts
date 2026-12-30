@@ -85,7 +85,7 @@ export function openTeam({ dir, token, keys }: TeamConfig, init = false) {
         .all(),
       dots: db.prepare("SELECT id,name,role,enabled FROM dot ORDER BY rowid").all(),
       groups: db
-        .prepare(`SELECT r.id,r.name,r.generation,coalesce(p.tools,1) AS tools,b.mention FROM room r
+        .prepare(`SELECT r.id,r.name,r.generation,coalesce(p.tools,1) AS tools,b.mention,b.epoch FROM room r
       LEFT JOIN room_policy p ON p.room=r.id LEFT JOIN im_link l ON l.room=r.id AND l.enabled=1 AND l.generation=r.generation
       LEFT JOIN im_binding b ON b.epoch=l.epoch ORDER BY r.rowid`)
         .all(),
@@ -121,12 +121,13 @@ export function openTeam({ dir, token, keys }: TeamConfig, init = false) {
           if (!row) return null;
           const mode = command.setting;
           if (mode === "mention" || mode === "automatic") {
+            if (command.generation !== row.generation || !command.epoch) return null;
             if (
               !db
                 .prepare(
-                  "UPDATE im_binding SET mention=? WHERE epoch IN (SELECT epoch FROM im_link WHERE room=? AND generation=? AND enabled=1)",
+                  "UPDATE im_binding SET mention=? WHERE epoch=? AND epoch IN (SELECT epoch FROM im_link WHERE room=? AND generation=? AND enabled=1)",
                 )
-                .run(Number(mode === "mention"), id, Number(row.generation)).changes
+                .run(Number(mode === "mention"), command.epoch, id, Number(row.generation)).changes
             )
               return null;
           } else {

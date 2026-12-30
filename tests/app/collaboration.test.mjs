@@ -1,3 +1,4 @@
+import { teamCommand } from "../../dist/packages/core/src/team.js";
 import childProcess from "node:child_process";
 import { join } from "node:path";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -29,7 +30,15 @@ function setup(t) {
   const change = (value, owner = team) =>
     owner.work.change(command(JSON.stringify({ key: randomUUID(), ...value })));
   const send = (text, target = room, actor = a) =>
-    change({ action: "send", room: target, actor, text, version: team.read().version, cap: 2 }).id;
+    change({
+      action: "send",
+      room: target,
+      actor,
+      text,
+      version: team.read().version,
+      cap: 2,
+      limits: JSON.stringify(target === room ? { [a]: 2, [b]: 2 } : {}),
+    }).id;
   const view = (actor = a) => team.work.show(room, actor);
   return { team, peer, a, b, room, change, send, view, member, config, connections };
 }
@@ -64,6 +73,225 @@ test("AC01.4 V1 real private and group input, pause and fresh publication after 
   assert.doesNotMatch(JSON.stringify(view(b)), /secret|private/);
   assert.match(JSON.stringify(team.work.show(a, a)), /private/);
   assert.equal(team.db.prepare("SELECT count(*) n FROM request WHERE status='settled'").get().n, 3);
+});
+test("AC05.8 CR01 stale room policy cannot follow a new IM binding", (t) => {
+  const { team, room, a } = setup(t);
+  const im = team.work.channel((m) => m);
+  const bind = (chat) =>
+    im.bind(
+      {
+        platform: "telegram",
+        tenant: "t",
+        bot: "bot",
+        kind: "group",
+        chat,
+        workspace: room,
+        actor: a,
+        sender: "owner",
+        audience: chat,
+        boundary: { earliest: 1, latest: 2 },
+      },
+      0,
+    );
+  const epoch = bind("first");
+  const old = team.read();
+  const policy = {
+    action: "roomPolicy",
+    setting: "automatic",
+    id: room,
+    version: old.version,
+    generation: old.groups[0].generation,
+    epoch,
+    key: randomUUID(),
+  };
+  im.unbind(epoch);
+  const next = bind("second");
+  assert.equal(team.change(policy), null);
+  const {
+    version,
+    groups: [group],
+  } = team.read();
+  assert.equal(version, old.version + 2);
+  assert.equal(group.mention, 1);
+  assert.equal(group.epoch, next);
+  assert.equal(team.change({ ...policy, version, generation: group.generation }), null);
+  assert.equal(team.change({ ...policy, version, epoch: next }), null);
+
+  const current = { ...policy, version, generation: group.generation, epoch: next };
+  assert.throws(() => teamCommand(JSON.stringify({ ...current, epoch: undefined })));
+  assert.ok(team.change(teamCommand(JSON.stringify(current))));
+  assert.equal(team.read().groups[0].mention, 0);
+});
+test("AC02.8 CR02 excerpts of one observation do not corroborate each other", async (t) => {
+  const { team, a, send, view, change, member, b } = setup(t);
+  team.work.capability.mount(a, "initial", true);
+  const turn = async (text) => {
+    const goal = send(text);
+    await team.work.run();
+    return goal;
+  };
+  let goal = await turn("sample");
+  const source = view().records[0].id;
+  const publish = () =>
+    change({
+      action: "publish",
+      source,
+      text: "sample",
+      goal,
+      version: view().goals.find((g) => g.id === goal).version,
+    });
+  publish();
+  await turn("/check");
+  assert.match(view().records.at(-1).text, /缺少/);
+  member("remove", b);
+  member("join", b);
+  goal = await turn("/check");
+  publish();
+  publish();
+  await turn("/check");
+  assert.match(view().records.at(-1).text, /缺少/);
+  assert.ok(!JSON.stringify(view().records).includes(source));
+  await turn("sample");
+  publish();
+  await turn("/check");
+  const verdict = JSON.parse(view().records.at(-1).text);
+  assert.equal(verdict.status, "match");
+  assert.ok(!verdict.sources.includes(source));
+});
+test("AC03.8 CR03 expired pause requires explicit resume then a fresh claim", async (t) => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const { team, a, b, room, send, view, change } = setup(t);
+  const goal = send("pause");
+  const state = () => view().goals[0];
+  const step = (action, more = {}) => change({ goal, version: state().version, action, ...more });
+  step("pause");
+  now = state().claimUntil - 1;
+  step("resume");
+  assert.equal(state().state, "ready");
+  step("pause");
+  now++;
+  const claim = { actor: b, text: "renew" };
+  assert.throws(() => step("take", claim));
+  step("resume");
+  assert.equal(state().state, "unclaimed");
+  assert.equal(await team.work.run(), false);
+  const version = state().version;
+  step("take", claim);
+  assert.throws(() => change({ goal, version, action: "take", actor: a, text: "stale" }));
+  step("accept");
+  assert.ok(await team.work.run());
+  assert.equal(state().actor, b);
+  step("pause");
+  now = state().claimUntil + 1;
+  step("resume");
+  assert.equal(state().state, "unclaimed");
+  step("take", claim);
+  step("accept");
+  step("pause");
+  now = state().deadline;
+  assert.throws(() => step("resume"));
+  assert.equal(team.work.show(room, a).goals[0].state, "paused");
+});
+test("AC03.9 CR03 private resume renews only the original Dot up to the deadline", async (t) => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const { team, a, send, change } = setup(t);
+  const goal = send("private", a);
+  const state = () => team.work.show(a, a).goals[0];
+  change({ goal, version: 1, action: "pause" });
+  now = state().deadline - 10000;
+  change({ goal, version: 2, action: "resume" });
+  assert.equal(state().claimUntil, state().deadline);
+  assert.equal(state().actor, a);
+  assert.ok(await team.work.run());
+  assert.equal(state().state, "answered");
+});
+test("AC02.9 CR04 frozen actor quotas survive handoff and reopening", async (t) => {
+  const { team, peer, a, b, room, change, view, config, connections } = setup(t);
+  const send = (limits) =>
+    change({
+      action: "send",
+      actor: a,
+      room,
+      text: "quota",
+      version: team.read().version,
+      cap: 3,
+      limits: JSON.stringify(limits),
+    }).id;
+  const goal = send({ [a]: 1, [b]: 2 });
+  assert.throws(() => send({ [a]: 4 }));
+  assert.throws(() => send({ [randomUUID()]: 1 }));
+  assert.throws(() => send({ [a]: -1 }));
+  assert.equal(view().goals.length, 1);
+  await enable(team, a);
+  await enable(team, b);
+  await team.work.run();
+  const state = () => view(view().goals[0].actor).goals[0];
+  const step = (action, more = {}) =>
+    change({ goal, version: state().version, action, ...more }, peer);
+  const propose = () => step("propose", { tool: "record", text: "sample" });
+  const reject = () => step("reject", { digest: state().card.digest });
+  propose();
+  reject();
+  assert.throws(propose);
+  assert.equal(state().spent, 1);
+  step("assign", { actor: b, text: "handoff" });
+  step("accept");
+  const reopened = openTeam(config);
+  connections.add(reopened.db);
+  await reopened.work.run();
+  assert.equal(state().actorCap, 2);
+  propose();
+  reject();
+  propose();
+  assert.equal(JSON.parse(state().card.body).actorCap, 2);
+  assert.equal(state().actorSpent, 2);
+  assert.equal(state().spent, 3);
+  step("approve", { digest: state().card.digest });
+  await reopened.work.dispatch();
+  assert.equal(state().state, "done");
+  assert.equal(team.db.prepare("SELECT count(*) n FROM sample_receipt").get().n, 1);
+});
+test("AC02.10 CR04 IM template freezes member limits and omitted actors get zero", async (t) => {
+  const { team, a, b, room, view, change } = setup(t);
+  const im = team.work.channel((m) => m);
+  const binding = {
+    platform: "telegram",
+    tenant: "test",
+    bot: "bot",
+    kind: "group",
+    chat: "group",
+    workspace: room,
+    actor: a,
+    sender: "owner",
+    audience: "members",
+    boundary: { earliest: 0, latest: 1 },
+  };
+  const limits = { [b]: 1 };
+  im.bind(binding, 3, undefined, limits);
+  limits[b] = 3;
+  const goal = im.receive({
+    ...binding,
+    mentions: ["bot"],
+    message: "1",
+    event: "1",
+    text: "synthetic",
+    thread: "",
+    time: { earliest: 2, latest: 3 },
+  });
+  const state = () => view().goals[0];
+  assert.equal(state().actorCap, 0);
+  await team.work.run();
+  await enable(team, a);
+  assert.throws(() =>
+    change({ goal, version: state().version, action: "propose", tool: "inspect", text: "test" }),
+  );
+  assert.equal(state().spent, 0);
+  change({ goal, version: state().version, action: "assign", actor: b, text: "handoff" });
+  change({ goal, version: state().version, action: "accept" });
+  assert.equal(state().actorCap, 1);
+  assert.equal(state().cap, 3);
 });
 async function enable(team, actor, transport = "http") {
   const c = team.work.capability;

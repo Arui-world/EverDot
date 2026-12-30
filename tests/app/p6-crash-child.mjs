@@ -26,7 +26,14 @@ process.once("message", async ({ config, point, compete }) => {
   const { dots, groups, version } = team.read();
   const actor = dots[0].id,
     room = groups[0].id;
-  const goal = send("send", { actor, room, version, text: "synthetic", cap: 1 }).id;
+  const goal = send("send", {
+    actor,
+    room,
+    version,
+    text: "synthetic",
+    cap: 1,
+    limits: { [actor]: 1, [dots[1].id]: 1 },
+  }).id;
   if (point === "inbox") park();
   if (point === "assign") {
     send("assign", { goal, version: 1, actor: dots[1].id, text: "review" });
