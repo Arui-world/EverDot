@@ -1,8 +1,8 @@
-# P6 · 协作与渠道设计（v0.1 草案）
+# P6 · 协作与渠道设计（v0.1 已确认）
 
 [需求](requirements.md) · [任务](tasks.md) · [架构基线](../../docs/architecture.md)
 
-以下为待审契约。沿用 [P2](../p2-approval/design.md) 的效果账本、[P3](../p3-goals/design.md) 的控制面与 [P5](../p5-memory/design.md) 的记忆规则。三者均未证明多主体安全。
+沿用 [P2](../p2-approval/design.md) 的效果账本、[P3](../p3-goals/design.md) 的控制面与 [P5](../p5-memory/design.md) 的记忆规则。三者均未证明多主体安全。
 
 ## D1 身份与可见性（R01、R02）
 

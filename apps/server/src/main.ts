@@ -4,6 +4,7 @@ import { execute } from "../../../packages/runtime/src/session.js";
 import { startWorker } from "../../../packages/worker/src/pump.js";
 import { openBrowserControl } from "./control.js";
 import { createApi } from "./api.js";
+import { teamApi } from "./team-web.js";
 import { reconcileExisting } from "./reconcile.js";
 
 function main() {
@@ -21,6 +22,8 @@ function main() {
       "private",
       "readonly",
       "memory-init",
+      "collaboration-init",
+      "collaboration",
       "memory",
       "reconcile",
       "browser-init",
@@ -64,6 +67,16 @@ function main() {
     port > 65535
   )
     throw Error("invalid configuration");
+  if (mode === "collaboration" || mode === "collaboration-init") {
+    const { control, app } = teamApi({ dir, token, keys }, mode === "collaboration-init");
+    if (mode === "collaboration-init") return control.db.close();
+    return listen(
+      app.fetch,
+      port,
+      () => Promise.resolve(),
+      () => control.db.close(),
+    );
+  }
   const { control, app } = createApi(
     { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys, auditor },
     () => loop.wake(),
@@ -74,8 +87,21 @@ function main() {
     return;
   }
   const loop = startWorker(control, execute);
+  listen(
+    app.fetch,
+    port,
+    () => loop.stop(),
+    () => control.db.close(),
+  );
+}
+function listen(
+  fetch: ReturnType<typeof createApi>["app"]["fetch"],
+  port: number,
+  drain: () => Promise<void>,
+  close: () => void,
+) {
   const server = serve(
-    { fetch: app.fetch, hostname: "127.0.0.1", port, overrideGlobalObjects: false },
+    { fetch, hostname: "127.0.0.1", port, overrideGlobalObjects: false },
     (info) => {
       console.log(`EverDot local http://127.0.0.1:${info.port}`);
       process.send?.({ port: info.port });
@@ -85,10 +111,10 @@ function main() {
   function stop() {
     if (stopping) return;
     stopping = true;
-    const drained = loop.stop();
+    const drained = drain();
     server.close(() => {
       void drained.finally(() => {
-        control.db.close();
+        close();
         if (process.connected) process.disconnect();
       });
     });

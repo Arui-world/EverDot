@@ -1,4 +1,4 @@
-# P6 · Dot 协作、群聊与 IM 渠道需求（v0.1 草案）
+# P6 · Dot 协作、群聊与 IM 渠道需求（v0.1 已确认）
 
 [路线图 P6](../../docs/roadmap.md#p6--dot-协作群聊与-im-渠道) · [设计](design.md) · [任务与待决项](tasks.md) · [交接](report.md)
 
