@@ -187,11 +187,10 @@ function check(read, version, localArchitecture = false) {
       expect(valid && !!referenceContents.get(target[1]), name+' 缺失引用 '+ref)
     }
     if (name === 'code-review') {
-
-      for (const item of ['verify','everdot','review-policy']) {
-        expect(directLinks.some(m => m[2] === 'references/'+item+'.md'), '缺少审查路由 '+item)
+      for (const item of ['verify','everdot','review-policy','review-checklist']) {
+        expect(directLinks.some(m => m[2].split('#')[0] === 'references/'+item+'.md'), '缺少审查路由 '+item)
       }
-      const checklist = reviewProse(referenceContents.get(reviewChecklist) ?? get(dir+reviewChecklist))
+      const checklist = reviewProse(referenceContents.get(reviewChecklist) ?? '')
       const sections = [...checklist.matchAll(/^## (.+)$/gm)]
       expect(sections.length === reviewSections.length && reviewSections.every(title => sections.filter(m => m[1] === title).length === 1), '审查清单章节缺失或重复')
       for (let i = 0; i < sections.length; i++) {
@@ -199,8 +198,6 @@ function check(read, version, localArchitecture = false) {
         const body = checklist.slice(heading.index + heading[0].length, sections[i+1]?.index)
         expect(/^- \S/m.test(body), '缺少审查清单条款 '+heading[1])
       }
-      expect(reviewSections.every(title => directLinks.some(m => m[1] === title && m[2] === reviewChecklist+'#'+title)),
-        '缺少或错误的审查清单章节路由')
 
       expect(matchesLayout(get(dir+'agents/openai.yaml'), reviewInterface),
         '审查入口配置不匹配，请核对 interface.default_prompt 中的 $code-review 和字段结构')

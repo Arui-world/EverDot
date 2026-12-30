@@ -88,27 +88,21 @@ test('审查清单必须保留全部六个精确章节及条款', () => {
     /缺少审查清单条款 性能/)
 })
 
-test('审查入口必须直接路由各精确风险标题', () => {
-  for (const title of sections) {
-    const route = '(references/review-checklist.md#'+title+')'
-    assert.throws(() => check(changed(reviewSkill, route, ''), version), /审查清单章节路由/)
-    assert.throws(() => check(changed(reviewSkill, route, '(references/review-checklist.md#'+sections.find(s=>s!==title)+')'), version),
-      /审查清单章节路由/)
-  }
-  for (const replacement of ['<!-- $1 -->', '<!--\n$1\n-->', '```md\n$1\n```', '~~~\n$1\n~~~', '    $1', '`$1`']) {
-    const missing = changed(reviewSkill, /^(\| .*\[性能\].*\|)$/m, replacement)
-    assert.throws(() => check(missing, version), /审查清单章节路由/)
+test('风险清单可由单个正文链接按需查阅，无需逐节路由', () => {
+  const route = /\[[^\]\n]+\]\(references\/review-checklist\.md\)/
+  assert.doesNotThrow(() => check(changed(reviewSkill, route, '[按需参考](references/review-checklist.md)'), version))
+  for (const hidden of ['', '<!-- $& -->', '`$&`', '!$&']) {
+    assert.throws(() => check(changed(reviewSkill, route, hidden), version), /缺少审查路由 review-checklist/)
   }
 })
 
-test('审查入口允许不同标题、顺序与有效列表路由', () => {
-  const contents = checkout(reviewSkill)
-  const rows = contents.split('\n').filter(line => line.includes('](references/review-checklist.md#'))
-  const moved = contents.replace(/^## .*$/gm, '## 自定义章节')
-    .split('\n').filter(line => !rows.includes(line)).join('\n') +
-    '\n## 独立参考索引\n' + rows.reverse().map(line => '- ' + line.split('|')[2].trim()).join('\n')
-  assert.doesNotThrow(() => check(f => f === reviewSkill ? moved : checkout(f), version))
+test('可选章节链接仍须指向有效风险条款', () => {
+  const link = '(references/review-checklist.md)'
+  const extra = title => changed(reviewSkill, link, '(references/review-checklist.md#'+title+')')
+  assert.doesNotThrow(() => check(extra('安全性'), version))
+  assert.throws(() => check(extra('无效章节'), version), /缺失引用/)
 })
+
 test('审查入口拒绝仅出现在代码、注释或图片中的策略引用', () => {
   const line = /^(.*\]\(references\/review-policy\.md\).*)$/m
   for (const replacement of ['<!-- $1 -->', '```md\n$1\n```']) {

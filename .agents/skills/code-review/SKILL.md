@@ -5,23 +5,8 @@ description: 只读审查 Git Diff、PR、分支、提交、暂存区或工作�
 
 # 代码审查
 
-用户发起只读审查。仅审实现前规格时走项目的 Spec Review 流程。
+用户发起独立只读审查。规格审查遵循项目的 Spec Review 约定。
 
-按[审查策略](references/review-policy.md)锁定范围与快照，确定判定和停止条件。Git 示例按目标选读，§3 仅分工时读，接续条款按需读。
+依[审查策略](references/review-policy.md)确定目标版本，默认只审最小必要模块及其直接影响。按实际风险选读[检查清单](references/review-checklist.md)和 [EverDot 约束](references/everdot.md)。
 
-## 风险参考
-
-只读命中的检查项及项目约定的相关规则，可多选。
-
-仅在 EverDot 审查身份、审批、执行、设备、恢复、记忆或分层变更时，补读[项目约束](references/everdot.md)对应条款。
-
-| 信号 | 规则 |
-| --- | --- |
-| 条件、计算、状态迁移、兼容性 | [业务逻辑](references/review-checklist.md#业务逻辑) |
-| 外部输入、权限、隐私、工具执行 | [安全性](references/review-checklist.md#安全性) |
-| 异步、共享状态、事务、重放、数据一致性 | [并发与一致性](references/review-checklist.md#并发与一致性) |
-| 循环、查询、批量、缓存、资源占用 | [性能](references/review-checklist.md#性能) |
-| 失败分支、超时、取消、重试 | [异常处理](references/review-checklist.md#异常处理) |
-| 依赖方向、公共接口兼容性、跨模块契约 | [架构合理性](references/review-checklist.md#架构合理性) |
-
-从需求和契约独立判断预期，追踪可达输入、调用链和跨模块影响，检验上游校验、幂等、补偿等反证。按[验证方法](references/verify.md)核实已有证据，针对风险补验并保留可复用反例。核对覆盖后交付一份报告，不批准部分审查。
+独立判断可达路径、影响及反证，按[验证方法](references/verify.md)复用可靠证据，针对缺口补验。简报范围、实质问题、证据和结论。必要路径或关键证据缺失不得批准。复审仅核原阻断、修复及直接影响，结论明确即停。
