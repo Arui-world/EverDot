@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { supported } from "./windows-peer.js";
 import type { DatabaseSync } from "node:sqlite";
 import { hash } from "../../evidence/src/vault.js";
 import { evidenceSkill } from "../../core/src/skills.js";
@@ -15,6 +16,7 @@ export function capabilities(
   db: DatabaseSync,
   write: <T>(fn: () => T) => T,
   revision: () => number,
+  dir: string,
 ) {
   function row(actor: string) {
     revision();
@@ -31,22 +33,52 @@ export function capabilities(
       Date.now(),
     );
   }
-  function snapshot(actor: string, transport: Transport) {
+  function snapshot(actor: string, transport: Transport, actual: string) {
     const c = row(actor);
     return JSON.stringify({
       instance: hash(String(db.prepare("SELECT identity FROM installation").get()?.identity)),
       actor,
       transport,
-      target: target(transport),
+      target: actual,
       current: c ?? null,
     });
   }
+  function invalidate(actor: string, epoch: string) {
+    write(() => {
+      if (
+        db
+          .prepare(
+            "UPDATE capability SET state='revoked',epoch=? WHERE actor=? AND epoch=? AND transport='stdio'",
+          )
+          .run(randomUUID(), actor, epoch).changes
+      )
+        log(actor, epoch, "invalidate", "stdio");
+    });
+  }
+  function measure(actor: string, transport: Transport) {
+    const c = write(() => row(actor));
+    let actual: string | undefined;
+    try {
+      actual = target(transport, dir);
+      return actual;
+    } finally {
+      if (
+        transport === "stdio" &&
+        c?.transport === transport &&
+        c.state !== "revoked" &&
+        (actual !== c.target || (c.state !== "discovering" && c.manifest !== inventory))
+      )
+        invalidate(actor, c.epoch);
+    }
+  }
   function card(actor: string, transport: Transport) {
-    return write(() => snapshot(actor, transport));
+    const actual = measure(actor, transport);
+    return write(() => snapshot(actor, transport, actual));
   }
   async function update(actor: string, transport: Transport, action: string, expected: string) {
+    const actual = measure(actor, transport);
     const epoch = write(() => {
-      if (snapshot(actor, transport) !== expected) throw Error("stale consent");
+      if (snapshot(actor, transport, actual) !== expected) throw Error("stale consent");
       const c = row(actor);
       if (action === "revoke" && c) {
         db.prepare("UPDATE capability SET state='revoked',epoch=? WHERE actor=?").run(
@@ -60,6 +92,7 @@ export function capabilities(
         action === "confirm" &&
         c?.state === "discovered" &&
         c.transport === transport &&
+        c.target === actual &&
         c.manifest === inventory
       ) {
         db.prepare("UPDATE capability SET state='enabled' WHERE actor=?").run(actor);
@@ -71,7 +104,7 @@ export function capabilities(
       db.prepare("INSERT OR REPLACE INTO capability VALUES(?,?,?,?,'discovering',NULL)").run(
         actor,
         next,
-        target(transport),
+        actual,
         transport,
       );
       log(actor, next, action, expected);
@@ -80,10 +113,24 @@ export function capabilities(
     if (!epoch) return;
     function guard() {
       const c = row(actor);
-      if (!c || c.epoch !== epoch || c.state !== "discovering" || c.target !== target(transport))
+      if (!c || c.epoch !== epoch || c.state !== "discovering" || c.target !== actual)
         throw Error("revoked");
     }
-    const manifest = await exchange(transport, target(transport), () => write(guard));
+    const manifest = await exchange(
+      transport,
+      actual,
+      (send) =>
+        write(() => {
+          guard();
+          send?.();
+        }),
+      undefined,
+      undefined,
+      dir,
+    ).catch((error) => {
+      if (transport === "stdio") invalidate(actor, epoch);
+      throw error;
+    });
     write(() => {
       guard();
       db.prepare("UPDATE capability SET state='discovered',manifest=? WHERE actor=?").run(
@@ -95,7 +142,11 @@ export function capabilities(
   }
   function active(actor: string) {
     const c = row(actor);
-    if (c?.state !== "enabled" || c.manifest !== inventory || c.target !== target(c.transport))
+    if (
+      c?.state !== "enabled" ||
+      c.manifest !== inventory ||
+      (c.transport === "stdio" ? !supported : c.target !== target(c.transport))
+    )
       throw Error("disabled");
     return c;
   }
@@ -144,6 +195,7 @@ export function capabilities(
     card,
     update,
     active,
+    invalidate,
     log,
     mount,
     load,

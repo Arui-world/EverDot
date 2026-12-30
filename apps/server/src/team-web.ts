@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
+import { supported } from "../../../packages/runtime/src/windows-peer.js";
 import { command } from "../../../packages/core/src/collaboration.js";
 import { Conflict } from "../../../packages/worker/src/collaboration.js";
 import { bodyLimit } from "hono/body-limit";
@@ -36,7 +37,7 @@ export function teamApi(config: TeamConfig, init = false, wake = () => {}) {
   });
   app.get("/", (c) => c.html(page));
   app.get("/team.js", (c) =>
-    c.body(`(${client.toString()})()`, 200, {
+    c.body(`(${client.toString()})(${supported})`, 200, {
       "Content-Type": "text/javascript; charset=utf-8",
     }),
   );
@@ -49,7 +50,8 @@ export function teamApi(config: TeamConfig, init = false, wake = () => {}) {
   });
   app.get("/capability/:actor/:transport", (c) => {
     const t = c.req.param("transport");
-    if (t !== "http" && t !== "sse") return c.json({ error: "disabled" }, 403);
+    if (t !== "http" && t !== "sse" && !(supported && t === "stdio"))
+      return c.json({ error: "disabled" }, 403);
     return c.json({ snapshot: control.work.capability.card(c.req.param("actor"), t) });
   });
   app.post(
@@ -59,7 +61,8 @@ export function teamApi(config: TeamConfig, init = false, wake = () => {}) {
       if (c.req.header("content-type") !== "application/json")
         return c.json({ error: "invalid" }, 415);
       const t = c.req.param("transport");
-      if (t !== "http" && t !== "sse") return c.json({ error: "disabled" }, 403);
+      if (t !== "http" && t !== "sse" && !(supported && t === "stdio"))
+        return c.json({ error: "disabled" }, 403);
       const expected: unknown = await c.req.json();
       if (typeof expected !== "string") return c.json({ error: "invalid" }, 400);
       await control.work.capability.update(
@@ -135,7 +138,7 @@ const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name
 <div id="dots"></div><h2>群聊</h2><form id="createGroup"><input name="name" required placeholder="群名" aria-label="群名"><button>建群</button></form><div id="groups"></div></section></main></html>`;
 const styles = `body{font:16px/1.6 system-ui;color:#163537;background:#f4f7f6}main{max-width:780px;margin:6vh auto;padding:16px}small{color:#346660}article{padding:16px;background:white;margin:12px 0;border-radius:12px;overflow-wrap:anywhere}input,button{font:inherit;padding:7px 12px;border:1px solid #bdceca;border-radius:8px;margin:4px;max-width:90%}button{background:#12645b;color:white;cursor:pointer}button:disabled{opacity:.5}#status{color:#973616}`;
 
-function client() {
+function client(stdio: boolean) {
   const get = (id: string) => document.getElementById(id) as HTMLElement;
   let token = "",
     version = 0,
@@ -373,7 +376,7 @@ function client() {
             if (name && role) void update({ action: "configure", id: d.id, name, role });
           });
           button(row, "私聊", () => void conversation(d.id, d, [], d.name).catch(fail));
-          for (const t of ["http", "sse"])
+          for (const t of stdio ? ["http", "sse", "stdio"] : ["http", "sse"])
             button(row, `能力 · ${t}`, () => void capability(d, t).catch(fail));
         }
         if (d.enabled)

@@ -42,7 +42,7 @@ export function collaboration(
   vault: Vault,
   clock = Date.now,
 ) {
-  const capability = capabilities(db, write, teamVersion);
+  const capability = capabilities(db, write, teamVersion, dir);
   const routes = imAdapter(db, () => null);
   function toolScope(room: string) {
     const row = db.prepare("SELECT epoch,tools FROM room_policy WHERE room=?").get(room);
@@ -658,10 +658,11 @@ export function collaboration(
       await exchange(
         c.transport,
         c.target,
-        () =>
+        (send) =>
           write(() => {
             if (!reserved) {
               requireState(approved(w).digest === digest);
+              send?.();
               return;
             }
             const row = get(w.id);
@@ -670,8 +671,11 @@ export function collaboration(
                 current(row) &&
                 row.state === "unknown" &&
                 toolScope(row.room).version === body.roomPolicy &&
+                clock() >= row.checked &&
+                clock() < body.expires &&
                 capability.active(row.actor).epoch === c.epoch,
             );
+            send?.();
           }),
         (manifest) =>
           write(() => {
@@ -709,7 +713,11 @@ export function collaboration(
             capability.log(w.actor, c.epoch, "receipt", sealed);
             return result;
           }),
-      );
+        dir,
+      ).catch((error) => {
+        if (c.transport === "stdio") capability.invalidate(w.actor, c.epoch);
+        throw error;
+      });
       reconcile();
     } catch {
       write(() => {

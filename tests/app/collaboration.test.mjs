@@ -1,3 +1,7 @@
+import childProcess from "node:child_process";
+import { join } from "node:path";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { teamApi } from "../../dist/apps/server/src/team-web.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "./fixture.mjs";
@@ -27,7 +31,7 @@ function setup(t) {
   const send = (text, target = room, actor = a) =>
     change({ action: "send", room: target, actor, text, version: team.read().version, cap: 2 }).id;
   const view = (actor = a) => team.work.show(room, actor);
-  return { team, peer, a, b, room, change, send, view, member, config };
+  return { team, peer, a, b, room, change, send, view, member, config, connections };
 }
 test("AC01.4 V1 real private and group input, pause and fresh publication after rejoin", async (t) => {
   const { team, peer, a, b, change, send, view, member } = setup(t);
@@ -183,12 +187,14 @@ test("AC02.1 handoff invalidates approval and conserves budget", async (t) => {
   step("reject", { digest: status().card.digest });
   assert.throws(() => step("propose", { text: "third", tool: "record" }));
 });
-for (const transport of ["http", "sse"])
+const windowsPeer =
+  process.platform === "win32" && process.arch === "x64" && process.version === "v24.16.0";
+for (const transport of windowsPeer ? ["http", "sse", "stdio"] : ["http", "sse"])
   test(`AC06.1 V3 consent, discovery and approval ${transport}`, async (t) => {
     const { team, a, send, view, change } = setup(t);
     const cap = team.work.capability;
     const snapshot = () => cap.card(a, transport);
-    assert.throws(() => cap.card(a, "stdio"));
+    if (!windowsPeer) assert.throws(() => cap.card(a, "stdio"));
     await assert.rejects(cap.update(a, transport, "consent", `${snapshot()}x`));
     assert.throws(() => cap.active(a));
     await cap.update(a, transport, "consent", snapshot());
@@ -217,6 +223,132 @@ for (const transport of ["http", "sse"])
     assert.equal(rows.length, 2);
     assert.doesNotMatch(JSON.stringify(rows), /private-argument/);
   });
+test("AC06.1 STDIO owner route, locked launch, identity and dispatch loss", async (t) => {
+  const { team, peer, config, a, change, send, view, connections } = setup(t);
+  const { app, control } = teamApi(config);
+  connections.add(control.db);
+  const origin = "http://127.0.0.1:3000";
+  const api = (action = "", snapshot) =>
+    app.request(`${origin}/capability/${a}/stdio${action}`, {
+      method: action ? "POST" : "GET",
+      headers: {
+        host: "127.0.0.1:3000",
+        origin,
+        "content-type": "application/json",
+        authorization: `Bearer ${config.token}`,
+      },
+      body: action ? JSON.stringify(snapshot) : undefined,
+    });
+  if (!windowsPeer) {
+    assert.equal((await api()).status, 403);
+    return;
+  }
+  let mode = "normal",
+    started = 0,
+    locked = 0;
+  const sent = [];
+  const spawn = childProcess.spawn;
+  const stage = join(config.dir, ".stdio-peer");
+  t.mock.method(childProcess, "spawn", (file, args, options) => {
+    assert.equal(options.cwd, stage);
+    assert.equal(options.shell, false);
+    assert.equal(file, join(stage, "node.exe"));
+    assert.throws(() => writeFileSync(file, "changed"));
+    assert.throws(() => renameSync(file, `${file}.other`));
+    assert.throws(() => renameSync(stage, `${stage}.other`));
+    assert.throws(() => writeFileSync(join(stage, "extra.dll"), "synthetic"));
+    locked++;
+    const proc = spawn(
+      file,
+      args,
+      mode === "identity" ? { ...options, env: { ...options.env, EXTRA: "synthetic" } } : options,
+    );
+    started++;
+    const write = proc.stdin.write.bind(proc.stdin);
+    proc.stdin.write = (data) => {
+      const { method } = JSON.parse(data);
+      sent.push(method);
+      if (mode === "loss" && method === "tools/call") {
+        proc.kill();
+        return true;
+      }
+      return write(data);
+    };
+    return proc;
+  });
+  const card = async () => (await (await api()).json()).snapshot;
+  const original = await card();
+  const target = JSON.parse(JSON.parse(original).target);
+  assert.ok(target.dependencies.length > 40 && target.launcher.length === 3);
+  assert.equal(started, 0);
+  for (const item of [
+    target.binary,
+    target.dependencies[0][1],
+    target.launcher[0][1],
+    target.environmentVersion,
+    target.args.at(-2),
+  ]) {
+    assert.notEqual((await api("/consent", original.replace(item, "changed"))).status, 200);
+  }
+  assert.equal(started, 0);
+  mode = "identity";
+  assert.notEqual((await api("/consent", original)).status, 200);
+  assert.equal(started, 1);
+  assert.deepEqual(sent, []);
+  assert.equal(JSON.parse(await card()).current.state, "revoked");
+  mode = "normal";
+  assert.equal((await api("/consent", await card())).status, 200);
+  assert.deepEqual(sent, ["initialize", "notifications/initialized", "tools/list"]);
+  assert.throws(() => team.work.capability.active(a));
+  assert.equal((await api("/confirm", await card())).status, 200);
+  assert.equal(started, 2);
+  async function approve() {
+    const goal = send("synthetic");
+    await team.work.run();
+    const state = () => view().goals.at(-1);
+    const issue = (action, more) => change({ action, goal, version: state().version, ...more });
+    issue("propose", { tool: "record", text: "synthetic" });
+    issue("approve", { digest: state().card.digest });
+    return state;
+  }
+  const revoked = await approve();
+  assert.equal((await api("/revoke", await card())).status, 200);
+  await peer.work.dispatch();
+  assert.equal(revoked().state, "answered");
+  assert.equal(started, 2);
+  assert.equal((await api("/consent", await card())).status, 200);
+  assert.equal((await api("/confirm", await card())).status, 200);
+  mode = "loss";
+  const lost = await approve();
+  await peer.work.dispatch();
+  assert.equal(lost().state, "unknown");
+  assert.equal(started, 4);
+  assert.equal(locked, started);
+  assert.equal(sent.filter((x) => x === "tools/call").length, 1);
+  assert.equal(existsSync(stage), false);
+  const reopened = openTeam(config);
+  try {
+    assert.equal(await reopened.work.dispatch(), false);
+    assert.equal(reopened.db.prepare("SELECT COUNT(*) n FROM sample_receipt").get().n, 0);
+  } finally {
+    reopened.db.close();
+  }
+  mode = "normal";
+  const cap = team.work.capability;
+  const before = sent.length;
+  const discovery = cap.update(a, "stdio", "consent", await card());
+  const other = peer.work.capability;
+  await other.update(a, "stdio", "revoke", other.card(a, "stdio"));
+  await assert.rejects(discovery);
+  assert.equal(sent.length, before);
+  assert.equal(started, 5);
+  const fresh = await card();
+  mkdirSync(stage);
+  writeFileSync(join(stage, "node.exe"), "synthetic");
+  assert.notEqual((await api("/consent", fresh)).status, 200);
+  assert.equal(started, 5);
+  assert.ok(existsSync(join(stage, "node.exe")));
+});
 test("AC06.2 skills load only on demand, deny after revocation, preserve tool order", async (t) => {
   const { team, send, a, view } = setup(t);
   const { toolMenu } = await import("../../dist/packages/core/src/skills.js");

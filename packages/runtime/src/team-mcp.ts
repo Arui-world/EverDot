@@ -1,3 +1,4 @@
+import { stdio, stdioTarget, type Guard } from "./stdio.js";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { connect, type Socket } from "node:net";
@@ -17,7 +18,8 @@ const tools = ["inspect", "record"].map((name) => ({
 export const inventory = JSON.stringify(tools);
 const host = "127.0.0.1",
   port = 39471;
-export function target(transport: Transport) {
+export function target(transport: Transport, dir?: string) {
+  if (transport === "stdio" && dir) return stdioTarget(dir, inventory);
   if (transport !== "http" && transport !== "sse") throw Error("no immutable executable handle");
   return JSON.stringify({
     service: "everdot-local-sample",
@@ -55,10 +57,13 @@ function sample(method: string, params: unknown, execute: (call: Call) => string
 export async function exchange(
   transport: Transport,
   approvedTarget: string,
-  check: () => void,
+  check: Guard,
   authorize?: (manifest: string) => Call,
   execute?: (call: Call) => string,
+  dir?: string,
 ) {
+  if (transport === "stdio" && dir)
+    return stdio(dir, inventory, approvedTarget, check, authorize, execute);
   if (target(transport) !== approvedTarget) throw Error("target changed");
   check();
   const sockets = new Set<Socket>();
