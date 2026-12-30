@@ -1,6 +1,6 @@
 # P5 · 启动与交接记录
 
-**2026-12-30，v0.3 已确认，首轮交付审查要求修改，修复自检完成，待独立定向复审。** [最新交接](#验收与交接) · [任务与审查范围](tasks.md) · [需求](requirements.md) · [设计](design.md)
+**2026-12-30，v0.3 已确认，CR01–07 独立定向复审通过，P5 已由用户验收。** [最新交接](#验收与交接) · [任务与审查范围](tasks.md) · [需求](requirements.md) · [设计](design.md)
 
 ## 基线
 
@@ -165,4 +165,6 @@ Windows，Node 24.16.0、npm 11.17.0、Git 2.49.0.windows.1。先在原实现运
 
 ## 验收与交接
 
-保持原 Draft PR。复审只比较 `8781aff7532dc73b9a0e8eec8f213a5fdd77d1be` 到该 PR 修复提交，按 CR01–07 核对上表反例、直接影响和新提交 CI。沿用首轮交付范围中的排除项、限制和[回退步骤](../../docs/p5-local.md#api-与故障处理)。请用户在独立新会话发起定向复审。P5 尚未验收、合并或部署。
+独立定向复审比较 `8781aff7532dc73b9a0e8eec8f213a5fdd77d1be` → `ab1c4ab3f81ca3b257ab9914eaa14519e08d91eb`：CR01–07 全部关闭，直接影响范围内无新增问题，结论 **APPROVE**。独立隔离构建并复跑压缩实验 20/20 通过；未重复全量测试，未调用真实模型或设备。已审提交的 [push CI](https://github.com/Arui-world/EverDot/actions/runs/52693970399) 和 [PR CI](https://github.com/Arui-world/EverDot/actions/runs/52693977144) 均通过。
+
+用户已确认 P5 验收。[原 PR #7](https://github.com/Arui-world/EverDot/pull/7) 保持 Draft，尚未合并或部署；原排除项、限制和[回退步骤](../../docs/p5-local.md#api-与故障处理)不变。
