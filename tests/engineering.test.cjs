@@ -53,6 +53,13 @@ test('私有原文必须由项目规则实际忽略，后续反向规则不能�
   assert.doesNotThrow(() => check(restored, version))
 })
 
+test('缺少任一核心 Skill 时工程检查失败', () => {
+  for (const name of ['feature-development', 'code-review']) {
+    const missing = '.agents/skills/' + name + '/SKILL.md'
+    assert.throws(() => check(f => f === missing ? null : checkout(f), version), /缺少或为空/)
+  }
+})
+
 test('审查策略必须由入口直接引用且内容可读', () => {
   const skill = '.agents/skills/code-review/'
   assert.throws(() => check(changed(skill+'SKILL.md', '(references/review-policy.md)', ''), version),
@@ -186,7 +193,7 @@ test('保留提示中带空格的 #，只去掉引号外的注释', () => {
 for (const [scenario, from, to] of [
   ['缺失', /^  default_prompt:.*$/m, ''],
   ['注释', '  default_prompt:', '  # default_prompt:'],
-  ['错误名称', '$code-review', '$testing'],
+  ['错误名称', '$code-review', '$feature-development'],
   ['同名前缀', '$code-review', '$code-review-extra'],
   ['引用只存在于注释', /^  default_prompt:.*$/m, '  default_prompt: "审查" # $code-review'],
   ['错误层级', '  default_prompt:', 'default_prompt:'],
