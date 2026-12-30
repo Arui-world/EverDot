@@ -1,7 +1,11 @@
 import { memory as createMemory } from "../../../packages/memory/src/store.js";
 import { memoryPolicy } from "../../../packages/core/src/memory.js";
 import { marker, memoryRoot, setup } from "../../../packages/memory/src/schema.js";
-import { goalView, prepareViews } from "../../../packages/worker/src/goal-results.js";
+import {
+  goalView,
+  prepareViews,
+  prepareMemorySources,
+} from "../../../packages/worker/src/goal-results.js";
 import { verifyOriginal } from "../../../packages/runtime/src/goal-store.js";
 import type { GoalRow } from "../../../packages/worker/src/goals.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -202,7 +206,13 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
     });
     if (db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode !== "wal")
       throw Error("WAL unavailable");
-    const memory = objects && memoryDir ? createMemory(db, objects, session, workspace) : undefined;
+    function prepareSources(events: string[]): () => boolean {
+      return prepareMemorySources(store, events);
+    }
+    const memory =
+      objects && memoryDir
+        ? createMemory(db, objects, session, workspace, prepareSources)
+        : undefined;
     function authorized() {
       if (memoryDir && !memoryDir.current()) return false;
       if (browser && !browser.current()) return false;

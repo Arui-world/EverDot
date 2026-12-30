@@ -38,6 +38,7 @@ export function attempts(store: Store, job: Claim, check: () => void, interrupt:
   }
   function begin(limit: number) {
     return audit(() => {
+      if (store.memory?.lostAuthority(job.id)) return null;
       const now = Date.now();
       const used = db.prepare("SELECT count(*) n FROM attempt WHERE event=?").get(job.id)
         ?.n as number;

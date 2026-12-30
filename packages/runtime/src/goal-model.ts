@@ -20,7 +20,7 @@ export function localRequest(
   writer: { check(): void; generation: number },
   digest: string,
   maximum: number,
-  receive: () => LocalResult,
+  receive: () => LocalResult | null,
   checkpoint?: Execution["checkpoint"],
   batch?: { reserve(id: number): void; active(id: number): boolean; send(id: number): LocalResult },
   stillCurrent?: () => boolean,
@@ -36,6 +36,7 @@ export function localRequest(
     return true;
   }
   const generation = p.generation;
+  const goalId = p.id;
   const prior = db
     .prepare("SELECT receipt FROM goal_request WHERE event=? AND digest=? AND state='settled'")
     .get(job.id, digest);
@@ -100,13 +101,10 @@ export function localRequest(
       throw Error("reservation mismatch");
     // This stack still owns the single-use handoff. A withdrawn grant invalidates
     // writer.check(), but cannot make a call that we have not entered ambiguous.
-    if (
-      sameGrant(db, job.id) &&
-      eligible() &&
-      (!stillCurrent || stillCurrent()) &&
-      (!batch || batch.active(Number(id)))
-    )
-      return true;
+    if (sameGrant(db, job.id) && eligible()) {
+      if (stillCurrent && !stillCurrent()) stopGoal(db, goalId, "memory_changed", Date.now());
+      else if (!batch || batch.active(Number(id))) return true;
+    }
     settle(store, read(), "void");
     return false;
   }
@@ -115,7 +113,14 @@ export function localRequest(
   checkpoint?.("armed");
   const response = write(() => {
     if (!transition("armed", "admitted")) return null;
-    return batch ? batch.send(id) : receive();
+    if (batch) return batch.send(id);
+    const result = receive();
+    // Only the synchronous memory adapter can prove expiry before handoff.
+    if (result === null) {
+      settle(store, read(), "void");
+      stopGoal(db, p.id, "memory_changed", Date.now());
+    }
+    return result;
   });
   if (!response) throw Error("stopped");
   checkpoint?.("received");
@@ -189,11 +194,10 @@ export function goalModel(
           hash(JSON.stringify([input, expected])),
           0,
           () => {
-            if (
-              !selection ||
-              mem.receive(job.id, input, selection, options.memoryInput) !== request
-            )
-              throw Error("invalid memory handoff");
+            if (!selection) throw Error("missing selection");
+            const admitted = mem.receive(job.id, input, selection, options.memoryInput);
+            if (admitted === null) return null;
+            if (admitted !== request) throw Error("invalid memory handoff");
             return { receipt: expected, cost: 0 };
           },
           options.checkpoint,

@@ -131,6 +131,7 @@ export function ledger(
     return i;
   }
   function propose(job: Claim, c: Source, check: () => void) {
+    const verified = memory?.prepareCheck(job.id);
     return write(() => {
       check();
       const now = clock();
@@ -209,8 +210,12 @@ export function ledger(
         digest,
         secret,
       );
-      db.prepare("INSERT INTO approval(id,state) VALUES(?,'pending')").run(i.id);
-      audit(job.id, job.run, "runtime", "proposed");
+      const stale = memory && !memory.inspect(job.id, now, verified);
+      db.prepare("INSERT INTO approval(id,state) VALUES(?,?)").run(
+        i.id,
+        stale ? "invalidated" : "pending",
+      );
+      audit(job.id, job.run, "runtime", stale ? "stale_memory_change" : "proposed");
       check();
       return byId(i.id);
     });
@@ -287,6 +292,7 @@ export function ledger(
     return { action: d.action, state: latest?.state, revision: latest?.revision, duplicate: false };
   }
   function claim(job: Claim, c: Source, check: () => void, barrier?: (point: string) => void) {
+    const verified = memory?.prepareCheck(job.id);
     return write(() => {
       check();
       const now = clock(),
@@ -302,7 +308,7 @@ export function ledger(
         memory &&
         i.state === "approved" &&
         i.status === "ready" &&
-        !memory.inspect(job.id, now)
+        !memory.inspect(job.id, now, verified)
       ) {
         db.prepare("UPDATE approval SET state='invalidated',revision=revision+1 WHERE id=?").run(
           i.id,
@@ -351,8 +357,9 @@ export function ledger(
       const observed = clock();
       if (!live(db, job, observed) || observed >= i.expires) throw Error("approval expired");
       if (memory) {
+        if (!verified) throw Error("missing memory check");
         barrier?.("memory_claim");
-        const receipt = memory.apply(job.id, i.effectKey, observed);
+        const receipt = memory.apply(job.id, i.effectKey, observed, verified);
         const result = objects.seal("result", i, receipt);
         if (
           db

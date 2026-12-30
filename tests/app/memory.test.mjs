@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { note, setup } from "./memory.mjs";
+import { copyFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
 test("AC01.1 P5 authorized version and independent session receipt", async (t) => {
   const s = setup(t);
   const n = await s.apply("workspace", note("one"));
@@ -67,8 +69,17 @@ test("AC01.2 P5 personal scope, separate approvals and immediate revocation", as
   assert.deepEqual(await find(), []);
   assert.equal((await s.goal("before")).hit.id, p.id);
   const revoke = { key: "remove", expectedRevision: 1 };
-  for (let i = 0; i < 2; i++) await s.http(`${domain}/grants/${grant.event}/revoke`, revoke);
+  const receipt = await s.http(`${domain}/grants/${grant.event}/revoke`, revoke);
+  assert.deepEqual(await s.http(`${domain}/grants/${grant.event}/revoke`, revoke), receipt);
   s.restart();
+  const status = `${domain}/changes/${receipt.event}`;
+  assert.equal((await s.http(status)).effect, "revoked");
+  assert(
+    (await s.http(`${domain}/changes`)).items.some(
+      (x) => x.event === receipt.event && x.state === "revoked",
+    ),
+  );
+  await s.http(`${workspace}/changes/${receipt.event}`, null, 404);
   assert.equal((await s.goal("after")).hit, null);
   assert.equal(s.blocks.at(-1), "");
   assert.doesNotMatch(JSON.stringify(await s.http("/messages")), /privateSentinel/);
@@ -81,6 +92,8 @@ test("AC01.2 P5 personal scope, separate approvals and immediate revocation", as
   assert.equal((await s.goal("display")).hit, null);
   await s.http(`${workspace}/changes`, operation("forget", p.id), 409);
   assert.ok(display.event);
+  s.control.db.exec("UPDATE binding SET enabled=0; UPDATE binding SET enabled=1");
+  await s.http(status, null, 404);
 });
 test("AC01.3 P5 persistent time and preserved chat after forgetting", async (t) => {
   const s = setup(t);
@@ -224,7 +237,7 @@ test("AC03.2 P5 dedicated mode, query length, isolation and non-upgrade", async 
 
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { dispatch } from "../../dist/packages/worker/src/outbox.js";
+import { dispatch, enqueue } from "../../dist/packages/worker/src/outbox.js";
 import { consumer } from "../../dist/packages/worker/src/inbox.js";
 import { execute } from "../../dist/packages/runtime/src/session.js";
 import { tick } from "../../dist/packages/worker/src/goals.js";
@@ -306,6 +319,173 @@ test("AC01.3 P5 revocation between selection and synchronous admission", async (
   assert.equal(fired, true);
   assert.equal(received, 0);
   assert.equal(store.db.prepare("SELECT count(*) n FROM memory_use").get().n, 0);
+  assert.equal(store.db.prepare("SELECT state FROM goal_request").get().state, "void");
+  s.restart();
+  const state = await s.http("/goals");
+  assert.equal(state.goals[0].reason, "memory_changed");
+  assert.equal(state.goals[0].budget.cost.reserved, 0);
+  assert.notEqual(state.presence, "blocked");
+  await chatAfter(s);
+  assert.equal((await s.goal("next")).hit, null);
+});
+
+async function chatAfter(s) {
+  const msg = await s.http("/messages", { key: "nextChat", text: "hello" }, 202);
+  assert.equal(await s.run(), msg.id);
+  assert.equal((await s.http(`/messages/${msg.id}`)).delivery, "delivered");
+}
+
+test("AC01.3 P5 forget expires before C1, remains disabled and can be retried", async (t) => {
+  const s = setup(t),
+    n = await s.apply("workspace", note("seed"));
+  const cmd = operation("forget", n.id);
+  const first = await s.http(`${workspace}/changes`, cmd, 202);
+  const later = Date.now() + 1801000;
+  t.mock.method(Date, "now", () => later);
+  await s.run();
+  s.restart();
+  const failed = await s.http(`${workspace}/changes/${first.event}`);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.approval, null);
+  await s.http(`${workspace}/notes/${n.id}`, null, 404);
+  const second = await s.propose("workspace", { ...cmd, key: "retry" });
+  await s.http(`${workspace}/changes`, { ...cmd, key: "duplicate" }, 409);
+  await second.decide("deny");
+  await s.run();
+  await s.http(`${workspace}/notes/${n.id}`, null, 404);
+  await s.apply("workspace", { ...cmd, key: "final" });
+  await s.http(`${workspace}/changes`, { ...cmd, key: "again" }, 409);
+  assert.equal(s.control.db.prepare("SELECT forgotten FROM memory_head").get().forgotten, 1);
+  assert.equal(s.control.db.prepare("SELECT count(*) n FROM memory_effect").get().n, 2);
+});
+
+for (const state of ["expired", "revoked", "unknown"]) {
+  test(`AC01.4 P5 forget retry after ${state}`, async (t) => {
+    const s = setup(t),
+      n = await s.apply("workspace", note("seed"));
+    const cmd = operation("forget", n.id);
+    const first = await s.propose("workspace", cmd);
+    if (state === "expired") {
+      t.mock.method(Date, "now", () => first.card.expires);
+      assert.equal((await s.http(first.path)).state, "expired");
+    } else {
+      await first.decide();
+      const card = await s.http(first.path);
+      await s.http(`${first.path}/decisions`, {
+        action: "revoke",
+        key: "cancel",
+        revision: card.revision,
+        digest: card.digest,
+      });
+    }
+    await s.run();
+    await s.http(`${workspace}/notes/${n.id}`, null, 404);
+    const retry = { ...cmd, key: "retry" };
+    if (state === "unknown") {
+      // Contradictory terminal decision and effect must freeze the retry.
+      s.control.db.prepare("UPDATE effect SET status='unknown' WHERE id=?").run(first.card.id);
+      await s.http(`${workspace}/changes`, retry, 409);
+      assert.equal(s.control.db.prepare("SELECT forgotten FROM memory_head").get().forgotten, 0);
+    } else await s.apply("workspace", retry);
+  });
+}
+
+test("AC02.1 P5 queued revisions retire stale proposal without parking the inbox", async (t) => {
+  const s = setup(t),
+    n = await s.apply("workspace", note("seed"));
+  const edit = { ...note("edit"), ...operation("revise", n.id) };
+  const first = await s.propose("workspace", edit);
+  const second = await s.http(
+    `${workspace}/changes`,
+    { ...edit, key: "second", text: "later" },
+    202,
+  );
+  await first.decide();
+  await s.run();
+  await s.run();
+  const info = await s.http(`${workspace}/changes/${second.event}`);
+  assert.equal(info.decision, "invalidated");
+  assert.equal(info.effect, null);
+  assert.equal((await s.http(`${workspace}/notes/${n.id}`)).revision, 2);
+  await chatAfter(s);
+});
+
+for (const point of ["queued", "pending", "approved", "outbox", "delivery"]) {
+  test(`AC01.2 P5 authority replacement during ${point}`, async (t) => {
+    const s = setup(t),
+      c = s.control,
+      db = c.db;
+    const change =
+      point === "queued"
+        ? await s.http(`${domain}/changes`, note("one"), 202)
+        : await s.propose("personal", note("one"));
+    const committed = ["outbox", "delivery"].includes(point);
+    if (point === "approved" || committed) await change.decide();
+    if (committed) {
+      const w = consumer(c),
+        job = w.claim();
+      await execute(c, w, job, { publish: (text) => enqueue(c, job, text) });
+    }
+    const attempts = () =>
+      db.prepare("SELECT count(*) n FROM attempt WHERE event=?").get(change.event).n;
+    const before = attempts();
+    const replace = () => db.exec("UPDATE binding SET enabled=0; UPDATE binding SET enabled=1");
+    if (point === "delivery") assert.equal(dispatch(c, undefined, replace), false);
+    else replace();
+    const w = consumer(c),
+      job = w.claim();
+    if (job) await execute(c, w, job, { publish: (text) => enqueue(c, job, text) });
+    assert.equal(dispatch(c), false);
+    assert.equal(attempts(), before);
+    assert.equal(db.prepare("SELECT count(*) n FROM visible").get().n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM memory_effect").get().n, Number(committed));
+    if (committed)
+      assert.equal(db.prepare("SELECT state FROM outbox").get().state, "blocked_authority");
+    await s.http(`${domain}/changes/${change.event}`, null, 404);
+    s.restart();
+    await chatAfter(s);
+  });
+}
+
+test("AC02.3 P5 unavailable original cannot establish a source or promotion", async (t) => {
+  const s = setup(t),
+    n = await s.apply("workspace", note("seed", "alpha"));
+  await s.goal("one", "alpha");
+  await s.goal("two", "alpha");
+  const db = s.control.db;
+  const { event, goal } = db
+    .prepare("SELECT event,goal FROM goal_step ORDER BY rowid LIMIT 1")
+    .get();
+  const file = join(s.config.dir, `${s.control.session}.sqlite.${event}`);
+  const source = { ...note("derived", "beta"), source: event };
+  const promote = {
+    ...operation("promote", n.id),
+    verified: true,
+    rules: 0,
+    text: "alpha",
+    expires: Date.now() + 90000,
+  };
+  const submit = (cmd) => s.http(`${workspace}/changes`, cmd, 409);
+  renameSync(file, `${file}.offline`);
+  assert.equal((await s.http(`/goals/${goal}`)).integrity, false);
+  await submit(source);
+  await submit(promote);
+  copyFileSync(`${file}.offline`, file);
+  await submit(source);
+  renameSync(file, `${file}.copy`);
+  renameSync(`${file}.offline`, file);
+  await s.apply("workspace", source);
+  const card = await s.propose("workspace", promote);
+  await card.decide();
+  renameSync(file, `${file}.offline`);
+  await s.run();
+  assert.equal((await s.http(card.path)).state, "invalidated");
+  assert.equal(s.control.memory.stamp().rules, 0);
+  renameSync(`${file}.offline`, file);
+  db.prepare("UPDATE event SET task=task+1 WHERE id=?").run(event);
+  await submit({ ...promote, key: "bad" });
+  db.prepare("UPDATE event SET task=task-1 WHERE id=?").run(event);
+  await s.apply("workspace", { ...promote, key: "retry" });
 });
 
 test("AC01.1 P5 cross-period confirmation and traceable sources", async (t) => {
@@ -363,13 +543,22 @@ test("AC02.3 P5 rollback replaces a live source and rule expiry survives clock r
   const first = await s.apply("workspace", promote(a, "alpha", 0));
   await s.apply("workspace", { ...operation("demote", a.id), rules: 1, retain: true });
   const active = await s.apply("workspace", promote(b, "bravo", 2));
-  await s.apply("workspace", {
+  const rollback = {
     ...promote(a, "alpha", 3),
     action: "rollback",
     key: "roll",
     previous: first.event,
     replace: active.event,
-  });
+  };
+  const source = s.control.db
+    .prepare("SELECT event FROM memory_use ORDER BY rowid LIMIT 1")
+    .get().event;
+  const file = join(s.config.dir, `${s.control.session}.sqlite.${source}`);
+  renameSync(file, `${file}.offline`);
+  await s.http(`${workspace}/changes`, rollback, 409);
+  assert.equal(s.control.memory.stamp().rules, 3);
+  renameSync(`${file}.offline`, file);
+  await s.apply("workspace", rollback);
   s.restart();
   assert.equal((await s.goal("after", "bravo")).hit, null);
   assert.doesNotMatch(s.blocks.at(-1), /bravo/);

@@ -85,7 +85,12 @@ export function memoryRoutes(app: Hono, control: Control, wake: () => void) {
         ...(domain === "workspace" ? { rules: mem.stamp().rules } : {}),
         items: db
           .prepare(
-            "SELECT c.event,c.note,e.state,i.id approval,a.state decision FROM memory_change c JOIN event e ON e.id=c.event LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id WHERE domain=? AND c.authority=? ORDER BY e.seq DESC LIMIT 100",
+            `SELECT c.event,c.note,coalesce(e.state,'revoked') state,i.id approval,a.state decision
+             FROM memory_change c LEFT JOIN event e ON e.id=c.event
+             LEFT JOIN memory_grant g ON g.id=c.note AND g.revoked=c.event
+             LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
+             WHERE c.domain=? AND c.authority=? AND (e.id IS NOT NULL OR g.id IS NOT NULL)
+             ORDER BY c.rowid DESC LIMIT 100`,
           )
           .all(domain, mem.stamp().authority),
       })),
@@ -94,6 +99,14 @@ export function memoryRoutes(app: Hono, control: Control, wake: () => void) {
       read(c, "change", () => {
         const event = c.req.param("event") ?? "";
         if (!owns(event, domain)) return;
+        if (domain === "personal") {
+          const revoke = db
+            .prepare(`SELECT c.event,c.created,g.id AS grant,'revoked' AS state,'revoked' AS effect
+            FROM memory_change c JOIN memory_grant g ON g.revoked=c.event AND g.id=c.note
+            WHERE c.event=?`)
+            .get(event);
+          if (revoke) return revoke;
+        }
         const card = book.byEvent(event);
         if (card?.status === "confirmed") book.verify(card);
         return db
@@ -164,9 +177,10 @@ export function memoryRoutes(app: Hono, control: Control, wake: () => void) {
           return invalid(c);
         }
         const command = cmd;
+        const verified = mem.prepareCheck(command);
         const result = write(() => {
           check(revoke || command.action === "forget");
-          return mem.submit(domain, command);
+          return mem.submit(domain, command, verified);
         });
         if (!result) return conflict(c);
         notify();

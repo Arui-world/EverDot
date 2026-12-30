@@ -49,7 +49,14 @@ type Receipt = {
 };
 const ref = ({ id, revision, rule, grant }: Part) => ({ id, revision, rule, grant });
 const json = JSON.stringify;
-export function memory(db: DatabaseSync, objects: Vault, session: string, workspace: string) {
+type SourceCheck = (events: string[]) => boolean;
+export function memory(
+  db: DatabaseSync,
+  objects: Vault,
+  session: string,
+  workspace: string,
+  prepareSources: (events: string[]) => () => boolean,
+) {
   const sql = (s: string) => db.prepare(s);
   const { dot, principal, chat } = sql("SELECT dot,principal,chat FROM binding").get() as Record<
     string,
@@ -118,7 +125,8 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     if (
       !item ||
       item.state !== "done" ||
-      (item.authority !== null && (item.authority !== stamp().authority || !item.digest))
+      (item.authority !== null &&
+        (item.authority !== stamp().authority || !item.digest || !item.record))
     )
       return null;
     return hash(json([item.input, item.record, item.digest]));
@@ -260,7 +268,34 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     }
     return ids;
   }
-  function allowed(domain: Domain, c: Change, now: number, evidence: string[], event?: string) {
+  function sources(c: Change, evidence: string[]) {
+    if (c.source) return c.source === "owner" ? [] : [c.source];
+    if (c.action !== "promote" && c.action !== "rollback") return [];
+    const h = head(String(c.id));
+    if (!h || h.domain !== "workspace" || h.disabled || h.revision !== c.expectedRevision)
+      return [];
+    const origin = revision(String(c.id), c.expectedRevision).source;
+    return origin === "owner" ? evidence : [origin, ...evidence];
+  }
+  function prepareCheck(input: Change | string): SourceCheck {
+    const r = typeof input === "string" ? change(input) : undefined;
+    if (r && r.authority !== stamp().authority) return () => false;
+    const changeData = r ? open(r) : undefined;
+    const c = typeof input === "string" ? changeData?.command : input;
+    if (!c) return () => false;
+    const ids = sources(c, changeData?.evidence ?? proof(c));
+    if (!ids.length) return (events) => !events.length;
+    const check = prepareSources(ids);
+    return (events) => json(events) === json(ids) && check();
+  }
+  function allowed(
+    domain: Domain,
+    c: Change,
+    now: number,
+    evidence: string[],
+    event?: string,
+    check?: SourceCheck,
+  ) {
     if (
       (c.expires !== undefined && c.expires <= now) ||
       (c.observed !== undefined && c.observed > now) ||
@@ -268,6 +303,7 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     )
       return false;
     if (json(proof(c)) !== json(evidence)) return false;
+    if (check && !check(sources(c, evidence))) return false;
     if (c.action === "create") return true;
     const id = String(c.id);
     if (c.action === "revoke")
@@ -283,7 +319,12 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
         ? h.disabled === event
         : !h.disabled ||
             !!sql(
-              "SELECT 1 FROM intent i JOIN approval a ON i.id=a.id WHERE i.event=? AND a.state IN ('expired','denied','revoked','invalidated')",
+              `SELECT 1 FROM event e LEFT JOIN intent i ON i.event=e.id
+               LEFT JOIN approval a ON a.id=i.id LEFT JOIN effect x ON x.id=i.id
+               WHERE e.id=? AND ((e.state='failed' AND i.id IS NULL)
+                 OR a.state IN ('expired','denied','revoked','invalidated'))
+               AND (x.id IS NULL OR x.status='closed')
+               AND NOT EXISTS(SELECT 1 FROM memory_effect m WHERE m.event=e.id)`,
             ).get(h.disabled);
     const n = current(id, now);
     if (!n) return false;
@@ -330,7 +371,7 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     )
       sql("UPDATE memory_instance SET rules=rules+1").run();
   }
-  function submit(domain: Domain, c: Change) {
+  function submit(domain: Domain, c: Change, check: SourceCheck = (events) => !events.length) {
     const now = tick(c.action === "revoke" || c.action === "forget"),
       { authority } = stamp();
     const old = sql("SELECT * FROM memory_change WHERE authority=? AND domain=? AND key=?").get(
@@ -343,7 +384,7 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
         ? { status: 200, event: old.event, id: old.note }
         : null;
     const evidence = proof(c);
-    if (!allowed(domain, c, now, evidence)) return null;
+    if (!allowed(domain, c, now, evidence, undefined, check)) return null;
     const event = randomUUID(),
       note = c.id ?? randomUUID(),
       raw = json({ command: c, evidence });
@@ -387,10 +428,10 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     }
     return { status: 202, event, id: note };
   }
-  function inspect(event: string, now: number) {
+  function inspect(event: string, now: number, check?: SourceCheck) {
     const r = request(event);
     const { command: c, evidence } = open(r);
-    if (!allowed(r.domain, c, now, evidence, event)) return null;
+    if (!allowed(r.domain, c, now, evidence, event, check)) return null;
     const old = c.action === "forget" ? undefined : current(r.note, now);
     return {
       domain: r.domain,
@@ -405,8 +446,8 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
       reference: reference(r),
     };
   }
-  function apply(event: string, effectKey: string, now: number) {
-    const details = inspect(event, now);
+  function apply(event: string, effectKey: string, now: number, check: SourceCheck) {
+    const details = inspect(event, now, check);
     if (!details) throw Error("stale memory change");
     const { command: c, note: id, domain } = details;
     const next = c.expectedRevision + 1;
@@ -526,13 +567,8 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     const { plan, block, validUntil } = prepared;
     const now = tick();
     const { authority, generation } = stamp();
-    if (
-      now >= validUntil ||
-      generation !== plan.generation ||
-      plan.lines > 200 ||
-      Buffer.byteLength(block) > 25000 ||
-      hash(block) !== plan.block
-    )
+    if (now >= validUntil || generation !== plan.generation) return null;
+    if (plan.lines > 200 || Buffer.byteLength(block) > 25000 || hash(block) !== plan.block)
       throw Error("selection expired");
     // Recompute from the exact delivered entries. A search candidate alone
     // is not evidence of receipt, and a rendered rule can be a shorter excerpt.
@@ -550,9 +586,9 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     const raw = json(receipt),
       digest = hash(raw);
     const secret = objects.seal("usage", binding(event, digest, authority, `usage/${now}`), raw);
-    sql("INSERT INTO memory_use VALUES(?,?,?,?,?)").run(event, digest, secret, now, authority);
-    if (tick() >= validUntil) throw Error("expired before handoff");
+    if (tick() >= validUntil) return null;
     probe?.(block);
+    sql("INSERT INTO memory_use VALUES(?,?,?,?,?)").run(event, digest, secret, now, authority);
     return receipt.request;
   }
   function checked(event: string, input: string) {
@@ -599,8 +635,13 @@ export function memory(db: DatabaseSync, objects: Vault, session: string, worksp
     workspace,
     stamp,
     change,
+    lostAuthority(event: string) {
+      const r = change(event);
+      return !!r && r.authority !== stamp().authority;
+    },
     tick,
     submit,
+    prepareCheck,
     inspect,
     apply,
     visible,

@@ -92,6 +92,7 @@ export function client() {
     runs: "执行次数已用尽",
     time_overflow: "时间超出范围",
     authority: "授权失效",
+    memory_changed: "接收前记忆已变化，本次跟进已停止。请核对后重新委托。",
   };
   function add(parent: HTMLElement, tag: string, text = "", cls = "") {
     const node = document.createElement(tag);
@@ -300,7 +301,7 @@ export function client() {
     for (const item of data.items) {
       const section = add(box, "section", "");
       add(section, "small", `${item.note} · ${item.decision ?? item.state}`);
-      button(section, "查看笔记", () => show(item.note));
+      if (item.state !== "revoked") button(section, "查看笔记", () => show(item.note));
       button(section, "交付状态", async () => display(await api(`${base}/changes/${item.event}`)));
       if (item.approval)
         button(section, "核对审批", async () => {

@@ -45,6 +45,8 @@ npm start
 ```
 
 - 保存返回的 event 和 id。同域同键原样重放返回原收据。409 时重新核对版本和原请求。用同域 `GET changes/:event` 查审批 ID，再用 `GET approvals/:id` 查卡。同一路径下 `POST decisions` 传新 key、卡片 revision、digest 和 action（approve、deny 或 revoke）。不确定时先用 `POST reconcile` 传 key 查原卡效果。
+- 个人共享撤销同步生效，可用返回的 event 在个人域变更列表和详情核对 `revoked` 收据。没有待批卡或聊天交付。并发修订显示 `invalidated` 时，请先重读当前版本。
+- 接收前记忆资格发生变化时，已确认未发送的请求释放预留，本次跟进以 `memory_changed` 停止。核对当前记忆后可重新委托。若来源跟进的原始证据不可用，先恢复原库并核验原委托，再提交笔记、晋升或回滚。
 - 重新遗忘传新 key、action 为 forget、id、expectedRevision 和 reason。回滚额外要求工作区当前 rules 版本、previous 为仍有效的已降级规则事件、replace 为被替换的活动规则事件、原片段 text、verified 为 true、expires 为未来 UTC 毫秒且不超过 30 天。所有写入仍需逐笔审批，收紧共享权限可直接撤销。
 - 503 时先停写，核查时钟、实例身份和密钥。恢复可信时间后再查原进度。效果未知、证据不一致或启动失败时保留现场，禁止反复新建请求、修改时间高水位或复制旧授权。
 - 回退时停掉新服务，保留原位置的完整 v9 目录、密钥和回执供对账。用原代码、原模式与原目录运行 v7 或 v8。禁止混开、降版或用初始化覆盖。自动整理、向量后端和产品内手动压缩均未启用。

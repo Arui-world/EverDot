@@ -270,6 +270,8 @@ async function access(
         writer.check();
         const saved = await storage.submissionByRequest(root.id, job.id, ctx);
         if (expected !== null && saved?.id !== expected) return review();
+        if (!saved && store.memory?.lostAuthority(job.id))
+          return worker.settle(job, "failed", "authority", writer.check);
         if (mapping?.phase === "mapped" && (!saved || expected === null)) return review();
         const mapped = db
           .prepare("SELECT submission FROM event WHERE id=?")
@@ -387,6 +389,8 @@ async function access(
       const card = store.approvals?.byEvent(job.id);
       if (card?.status === "unknown" || card?.status === "inflight")
         return worker.settle(job, "pending", "unknown", writer.check);
+      if (store.memory?.lostAuthority(job.id))
+        return worker.settle(job, "failed", "authority", writer.check);
       if (card?.status === "confirmed") store.approvals?.verify(card);
       if (card && (card.state === "pending" || card.state === "approved")) return review();
       if (completed.type !== "input" || completed.requestId !== job.id) return review();

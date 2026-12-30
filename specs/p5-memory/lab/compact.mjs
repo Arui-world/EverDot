@@ -70,6 +70,29 @@ async function experiment(t, compact, fault = "") {
     "CREATE TABLE experiment(event TEXT PRIMARY KEY, original TEXT, task INTEGER, extra INTEGER, expected TEXT, received TEXT, final TEXT)",
   );
   const record = () => db.prepare("SELECT * FROM experiment").get();
+  // Reconstruct the final request from settled Pi records, independently of
+  // the adapter's transient messages and of the saved receipt.
+  function verifyReceived(entries, submissions) {
+    const saved = record();
+    const link = JSON.parse(saved.original);
+    const input = submissions.find((s) => s.id === link.submitted);
+    const write = submissions.find((s) => s.id === saved.extra);
+    assert.equal(input.type, "input");
+    assert.equal(input.status, "done");
+    assert.equal(write.type, "write");
+    assert.equal(write.status, "done");
+    const item = entries.find((e) => e.id === write.entry);
+    assert.equal(item.kind, "pi.compaction");
+    assert.equal(item.head, link.assistant);
+    assert.equal(item.model[0].content[0].text, expectedSummary);
+    const retained = entries
+      .filter((e) => e.id >= item.head && e.id < input.answer && e.id !== item.id)
+      .sort((a, b) => a.id - b.id)
+      .flatMap((e) => e.model ?? []);
+    assert.deepEqual(retained.map((m) => m.role), ["assistant", "toolResult", "system"]);
+    const messages = [retained[2], ...item.model, retained[0], retained[1]];
+    assert.equal(saved.received, hash(JSON.stringify(messages)), "received context");
+  }
   async function phase(first) {
     const writer = acquireWriter(store, worker, job);
     path = stepPath(writer.path, event);
@@ -372,6 +395,8 @@ async function experiment(t, compact, fault = "") {
           done.answer,
         );
         const canonical = (items) => items.slice().sort((a, b) => a.id - b.id);
+        if (fault === "settlement-receipt") db.exec("UPDATE experiment SET received='invalid'");
+        verifyReceived(entries, submissions);
         db.prepare("UPDATE experiment SET final=?").run(
           hash(JSON.stringify([canonical(entries), canonical(tasks), canonical(submissions)])),
         );
@@ -417,7 +442,8 @@ async function experiment(t, compact, fault = "") {
   if (fault === "unknown") db.exec("UPDATE effect SET status='unknown'");
   if (fault === "authority") db.exec("UPDATE binding SET enabled=0");
   if (fault === "expired") t.mock.method(Date, "now", () => c.expires);
-  if (fault && fault !== "delivery") {
+  const deliveryFault = ["delivery", "receipt-missing", "receipt-wrong", "receipt-mismatch"].includes(fault);
+  if (fault && !deliveryFault) {
     const reason = {
       trigger: "missing registration",
       register: "missing registration",
@@ -433,12 +459,13 @@ async function experiment(t, compact, fault = "") {
       budget: "stopped",
       placed: "answer status",
       answer: "answer interrupted",
+      "settlement-receipt": "received context",
     };
     await assert.rejects(phase(false), (e) => e.message.split("\n")[0] === reason[fault]);
-    assert.equal(calls, fault === "answer" ? 2 : 1);
+    assert.equal(calls, ["answer", "settlement-receipt"].includes(fault) ? 2 : 1);
     assert.equal(
       readdirSync(config.dir).filter((n) => n.startsWith("artifact-")).length,
-      ["placed", "answer"].includes(fault) ? 1 : 0,
+      ["placed", "answer", "settlement-receipt"].includes(fault) ? 1 : 0,
     );
     assert.equal(db.prepare("SELECT count(*) n FROM visible").get().n, 0);
     return;
@@ -461,7 +488,7 @@ async function experiment(t, compact, fault = "") {
           tasks = rows("tasks"),
           subs = rows("submissions");
         assert.equal(record().final, hash(JSON.stringify([entries, tasks, subs])));
-        assert(record().received);
+        verifyReceived(entries, subs);
         assert.equal(row.event, event);
         assert.equal(row.submission, subs[0].id);
         assert.equal(row.answer, subs[0].answer);
@@ -485,10 +512,15 @@ async function experiment(t, compact, fault = "") {
       }),
     );
   }
-  if (fault === "delivery") {
-    db.exec("UPDATE experiment SET final='invalid'");
+  if (deliveryFault) {
+    if (fault === "delivery") db.exec("UPDATE experiment SET final='invalid'");
+    else db.prepare("UPDATE experiment SET received=?").run(
+      fault === "receipt-missing" ? null : fault === "receipt-wrong" ? "0".repeat(64) : hash(job.input),
+    );
     assert.equal(dispatch(store), false);
     assert.equal(db.prepare("SELECT count(*) n FROM visible").get().n, 0);
+    const goal = db.prepare("SELECT * FROM goal").get();
+    assert.equal(goalView(store, goal, prepareViews(store, goal.id, false).get(goal.id)).integrity, false);
     return;
   }
   assert(dispatch(store));
@@ -522,7 +554,11 @@ for (const fault of [
   "budget",
   "placed",
   "answer",
+  "settlement-receipt",
   "delivery",
+  "receipt-missing",
+  "receipt-wrong",
+  "receipt-mismatch",
 ]) {
   test(`AC03.1 isolated compaction ${fault}`, { timeout: 15000 }, (t) =>
     experiment(t, true, fault),

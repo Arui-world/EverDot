@@ -111,7 +111,24 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
           return null;
       }
       if (queueBlocked(db)) return null;
-      const row = nextCandidate(store, clock);
+      // Unclaimed maintenance has no Pi history. Previously claimed events
+      // still need the session writer to retire a parked tool safely.
+      let row = nextCandidate(store, clock);
+      while (
+        row?.state === "pending" &&
+        row.submission === null &&
+        store.memory?.lostAuthority(String(row.id))
+      ) {
+        if (
+          !db
+            .prepare(
+              "UPDATE event SET state='failed',error='authority' WHERE id=? AND epoch IS NULL",
+            )
+            .run(String(row.id)).changes
+        )
+          break;
+        row = nextCandidate(store, clock);
+      }
       if (!row) return null;
       const until = elapsed() + ttl;
       const now = clock();
@@ -194,7 +211,10 @@ export function consumer(store: Store, clock = Date.now, elapsed = () => perform
     try {
       return write(() => {
         if (!current(job)) return false;
-        if (job.goal && state === "done") {
+        if (state === "done" && store.memory?.lostAuthority(job.id)) {
+          state = "failed";
+          error = "authority";
+        } else if (job.goal && state === "done") {
           // Keep ownership until the disposition and release commit together.
           // Roll back partial progress, without reusing a retired claim token.
           db.exec("SAVEPOINT goal_completion");

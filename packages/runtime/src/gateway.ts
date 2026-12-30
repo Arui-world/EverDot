@@ -194,6 +194,7 @@ export function gateway(
         const i = book.propose(job, browser ? browser.freeze(c) : c, check);
         if (!i && hold()) return sleep();
         if (!i) return { block: "conflict" };
+        if (book.memory && i.state === "invalidated") return { block: "invalidated" };
         // A signal only wakes the task. Pi forbids sleeping twice on a spent
         // key, including a premature wake with no decision in the ledger.
         for (let n = 0; ; n++) {
