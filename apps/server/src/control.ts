@@ -73,6 +73,7 @@ export type Config = {
   chat: string;
   keys?: Keys;
   auditor?: { token: string; expires: number; content: boolean; session: string };
+  guard?: (db: DatabaseSync) => boolean;
 };
 export function openControl(config: Config) {
   return connect(config);
@@ -87,6 +88,8 @@ export function openMemoryControl(config: Config, init = false) {
 }
 function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
   const { dir, token, principal, dot, chat } = config;
+  if (!config.guard && readdirSync(dir).includes("delivery-host.db"))
+    throw Error("delivery profile required");
   if (readdirSync(dir).includes(".collaboration-instance"))
     throw Error("collaboration instance only");
   if (
@@ -117,11 +120,14 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
     }
   }
   const path = join(dir, "control.db");
-  const db = new DatabaseSync(browser || memoryDir ? `${pathToFileURL(path).href}?mode=rw` : path);
+  const db = new DatabaseSync(
+    browser || memoryDir || config.guard ? `${pathToFileURL(path).href}?mode=rw` : path,
+  );
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
     const session = transaction(db, () => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (config.guard && !config.guard(db)) throw Error("incompatible delivery instance");
       if (memoryDir && version !== (memoryInit ? 0 : 9)) throw Error("wrong memory schema");
       if (browser && version !== (initialize ? 0 : 8)) throw Error("incompatible browser database");
       if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
@@ -201,7 +207,11 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         )
         .get(principal, dot, chat, verifier);
       if (objects)
-        checkKeyRing(db, objects.identifiers, memoryDir ? !!memoryInit : !browser || !!initialize);
+        checkKeyRing(
+          db,
+          objects.identifiers,
+          !config.guard && (memoryDir ? !!memoryInit : !browser || !!initialize),
+        );
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
@@ -216,6 +226,7 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         ? createMemory(db, objects, session, workspace, prepareSources)
         : undefined;
     function authorized() {
+      if (config.guard && !config.guard(db)) return false;
       if (memoryDir && !memoryDir.current()) return false;
       if (browser && !browser.current()) return false;
       return !!db
