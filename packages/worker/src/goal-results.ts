@@ -98,6 +98,7 @@ export function prepareViews(store: Store, id: string | null, messages: boolean)
   return result;
 }
 export function prepareDelivery(store: Store, event: string) {
+  if (store.deviceMode) return;
   if (!store.authorized() || !sameGrant(store.db, event)) return;
   const g = store.db
     .prepare("SELECT g.* FROM goal g JOIN goal_step s ON s.goal=g.id WHERE s.event=?")
@@ -345,7 +346,16 @@ export function deliveryAllowed(store: Store, event: string, evidence?: Evidence
   let reason = "blocked_authority";
   try {
     const g = d && getGoal(db, String(d.goal));
-    if (d && g && g.authority === d.authority && sameGrant(db, event)) {
+    if (store.deviceMode) {
+      if (
+        d &&
+        g &&
+        g.authority === d.authority &&
+        sameGrant(db, event) &&
+        store.deviceDelivery?.(event)
+      )
+        return true;
+    } else if (d && g && g.authority === d.authority && sameGrant(db, event)) {
       reason = "blocked_integrity";
       const spec = JSON.parse(g.spec) as GoalSpec;
       const list = checkedManifest(store, g, spec.count, evidence);
