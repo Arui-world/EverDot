@@ -22,6 +22,7 @@ type Call = {
   event: string;
   operation: string;
   authority: number;
+  request: string;
   pairing: number;
   device: string;
   digest: string;
@@ -193,6 +194,7 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
         Number(a.action !== "write"),
       );
       audit(event, "device_created", now);
+      if (a.action !== "write") matchWaiting(now, a.device, d.connection);
       return goal;
     });
   }
@@ -203,6 +205,7 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
       return {
         goal,
         dot,
+        requestKey: c.request,
         device: c.device,
         operation: c.operation,
         revoked: !!c.revoked,
@@ -260,6 +263,7 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
           db.prepare(
             "UPDATE goal SET state='waiting_device',revision=revision+1,changed=? WHERE id=?",
           ).run(now, goal);
+          matchWaiting(now, c.device, peer(c.device)?.connection);
         } else throw Error("invalid decision");
       }
       audit(c.event, `device_${action}`, now);
@@ -274,19 +278,22 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
         );
     });
   }
+  function matchWaiting(now: number, device: string, connection: string | null | undefined) {
+    if (!connection || !link.online(device, connection) || queueBlocked(db)) return false;
+    return (
+      db
+        .prepare(`UPDATE goal SET state='ready',revision=revision+1,changed=?
+      WHERE state='waiting_device' AND authority=? AND generation=1 AND runs<=1 AND proposals=0
+      AND id IN (SELECT c.goal FROM device_call c JOIN device d ON d.id=c.device
+        WHERE c.device=? AND c.pairing=d.pairing AND c.authority=d.authority AND c.expires>?
+        AND c.approved=1 AND c.revoked=0 AND c.status='ready')`)
+        .run(now, authority, device, now).changes !== 0
+    );
+  }
   function wake(device: string, connection: string) {
     return tx((now) => {
       expire(now);
-      if (!link.online(device, connection) || queueBlocked(db)) return false;
-      const d = peer(device);
-      if (!d) return false;
-      return (
-        db
-          .prepare(`UPDATE goal SET state='ready',revision=revision+1,changed=? WHERE state='waiting_device'
- AND authority=? AND runs<=1 AND proposals=0 AND id IN (SELECT goal FROM device_call WHERE device=? AND pairing=?
- AND approved=1 AND revoked=0 AND status='ready')`)
-          .run(now, authority, device, d.pairing).changes !== 0
-      );
+      return matchWaiting(now, device, connection);
     });
   }
   function permit(c: Call): DevicePermit {
@@ -307,9 +314,17 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
       task: task(c),
     };
   }
-  // Claim only after an authenticated wake. Offline before dispatch releases the Inbox.
+  // A wake is only a hint. A different connection may have committed the approval,
+  // or the only online notification may have arrived while an effect was unknown.
   function reserve() {
-    tx(expire);
+    tx((now) => {
+      expire(now);
+      if (queueBlocked(db)) return;
+      for (const row of db
+        .prepare(`SELECT id,connection FROM device WHERE authority=? AND connection IS NOT NULL`)
+        .all(authority))
+        matchWaiting(now, String(row.id), String(row.connection));
+    });
     const worker = consumer(store, clock);
     const job = worker.claim();
     if (!job) return null;

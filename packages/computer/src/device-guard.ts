@@ -65,13 +65,18 @@ export function deviceGuard(
     const valid = () => {
       const now = wall(),
         delta = elapsed() - since;
+      // Even a rejection before node_action exists must survive a clock rollback.
+      // Persist only the crossed deadline, never move the time watermark backwards.
+      if (start >= limit || now >= limit || start + delta >= limit) {
+        db.prepare("UPDATE node_guard SET observed=max(observed,?)").run(limit);
+        return false;
+      }
       return (
+        Number.isSafeInteger(start) &&
         Number.isSafeInteger(now) &&
         Number.isFinite(delta) &&
         delta >= 0 &&
         now >= start &&
-        now < limit &&
-        start + delta < limit &&
         channel.connected() &&
         channel.matches(p) &&
         !db.prepare("SELECT 1 FROM node_guard WHERE stopped=1 OR observed>?").get(now)

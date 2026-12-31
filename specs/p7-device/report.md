@@ -65,6 +65,31 @@
 - [device-local-v1](../../evals/runners/p7.mjs) 四题各一次。批准、离线恢复、目标漂移、未决恢复分别耗时 160、161、102、90 ms，最近秩 P95 为 161 ms。批准、离线恢复、未决恢复各写 1 次并交付 1 次。目标漂移在核销后阻止输入，保持未决。模型调用、费用、人工等待均 0，未衡量模型自主选择。
 - [Windows UIA 探针](lab/v01.ps1)和[合成应用](lab/ui-application.ps1)仅通过 tree-sitter-powershell 0.26.4 语法解析。Windows 11、Windows-MCP、真实窗口与截图测试均未执行。
 
+## 独立 AICR 修复自检
+
+PR #10 初审对象为 [026567d](https://github.com/Arui-world/EverDot/commit/026567de5e6c616c6809531802d56c9fa6b83efa)，结论 **REQUEST_CHANGES**。用户授权修复 CR01–03 及直接影响。以下记录修复者自检，独立定向复审待用户发起。未改数据库结构、依赖、正式服务入口及平台授权。
+
+### CR01 · P1 · AC01.2
+
+在已审构建上，节点首次在许可截止时拒绝，关闭数据库、回拨 100 ms 后重开，同一许可核销和输入各 1 次。[节点守卫](../../packages/computer/src/device-guard.ts)现在在检测到到期时把已跨过的截止时间写入现有 observed 字段，取最大值，覆盖首轮尚无 node_action 的拒绝路径。回拨后两次调用合计核销 0、输入 0。时钟低于已记录的时间时，节点继续拒绝输入。
+
+### CR02 · P1 · AC02.2–3
+
+已审版本在设备先上线再创建读任务、先上线再批准写任务、未决期间上线后成功对账三种情况下都未领取到目标。[设备任务](../../packages/worker/src/devices.ts)在创建读任务或批准写任务时尝试匹配，领取前再检查实际连接，覆盖 Web 和 worker 不共用连接状态的情况。未决时不推进待办，旧连接、过期任务、取消任务和未经批准的写入不能派发。对账解除阻塞后，原设备当前连接无需重复上线即可领取。
+
+### CR03 · P2 · AC03
+
+[浏览器实验](lab/web.mjs)先拦截未抵达服务端的创建，再让用户重试并丢弃已落库的成功响应。已审版本重提后出现 2 个 Goal。[客户端](../../apps/server/src/device-client.ts)现在仅在当前页面内存保留未确认的请求键、目标、正文及原截止时间。断线清屏，重连先读取属主任务列表，按 requestKey 查证。未找到时由用户明确重试原请求，已找到时标明原任务，另建委托需显式操作。退出或离开页面清除内存状态，不跨页面重载保留正文。
+
+### 本轮验证与复审入口
+
+Linux x86_64、Node v24.22.3，命令在仓库根运行。对比 026567d 至本轮修复提交，复审限定以上三项及直接影响。
+
+- `node scripts/check.cjs`、`node --test --test-reporter=dot tests/engineering.test.cjs`（36/36）、`npm ls --depth=0` 以及依次执行的 `npm run format`、`npm run lint`、`npm run typecheck`、`npm run build`、`npm test`（391 项）均退出 0。
+- 构建后执行 `node --test --test-name-pattern=CR0 tests/app/device.test.mjs`，CR01 一项与 CR02 四项均通过。[设备测试](../../tests/app/device.test.mjs)全文件 25/25，含合法输入、撤权、跨连接审批与过期对照。
+- 按[手册](../../docs/p7-local.md)设置 Playwright 和 Electron 后运行 `node --test specs/p7-device/lab/web.mjs`，通过。CR03 创建与查证顺序为 POST、GET、POST、GET，两次 POST 参数完全一致。再次提交及刷新后只有一个 Goal，未产生第三次创建，Electron 接续原交付。沿用 V03 的无头系统总线和字体缓存警告。
+- `node --test specs/p7-device/lab/v02.test.mjs` 13/13。`node specs/p7-device/lab/crash.mjs` 五处各 10/10，合成强杀 50/50。`node evals/runners/p7.mjs` 4/4，按题序 386、183、172、630 ms，P95 为 630 ms。目标漂移时写入与交付均 0，其余各写入和交付一次。模型调用及费用为 0。
+
 ## 验收与交接
 
-规格基线为 af39f3d，SR01–03 已独立定向复核关闭。跨平台开发增量沿用 [Draft PR #10](https://github.com/Arui-world/EverDot/pull/10)，可从 af39f3d 对比到分支最新提交。CI 以该提交的 GitHub 检查为准。仍需指定隔离 Windows 11 测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。补齐平台证据后继续正式设备连接、工具网关与三端联调。交付 AICR 及阶段验收未完成。
+规格基线为 af39f3d，SR01–03 已独立定向复核关闭。业务初审结论为 REQUEST_CHANGES，本轮修复沿用 [Draft PR #10](https://github.com/Arui-world/EverDot/pull/10)。CR01–03 待独立定向复审，CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。

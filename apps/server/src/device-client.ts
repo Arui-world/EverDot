@@ -7,6 +7,15 @@ export function deviceClient() {
   const input = (id: string) => el(id) as HTMLInputElement;
   const token = input("token"),
     text = input("text");
+  const create = el("create");
+  const createButton = create.querySelector("button") as HTMLButtonElement;
+  const another = document.createElement("button");
+  another.textContent = "另建委托";
+  another.hidden = true;
+  create.after(another);
+  // Session memory only. Never put approval text, tokens or pending writes in storage.
+  let pending: Extract<DeviceTask, { action: "write" }> | undefined;
+  let recovered: string | undefined;
   let secret = "",
     epoch = 0,
     ready = false;
@@ -24,13 +33,17 @@ export function deviceClient() {
     ready = false;
     el("tasks").replaceChildren();
     el("target").textContent = "";
-    el("create").hidden = true;
+    create.hidden = true;
+    create.onsubmit = null;
+    another.hidden = true;
     text.value = "";
     token.value = "";
   }
   function logout() {
     clear();
     secret = "";
+    pending = undefined;
+    recovered = undefined;
     el("board").hidden = true;
     el("login").hidden = false;
     el("status").textContent = "未连接";
@@ -49,7 +62,7 @@ export function deviceClient() {
       .filter(Boolean)
       .join(" · ");
     const detail = document.createElement("p");
-    detail.textContent = `任务 ${row.goal} · 版本 ${row.revision}`;
+    detail.textContent = `${row.goal === recovered ? "已查证的原任务" : "任务"} ${row.goal} · 版本 ${row.revision}`;
     article.append(label, detail);
     function button(title: string, action: string) {
       const b = document.createElement("button");
@@ -79,10 +92,15 @@ export function deviceClient() {
     const options = { headers, cache: "no-store", redirect: "error", credentials: "omit" } as const;
     try {
       let conflict = false;
+      let accepted = false;
       if (data) {
         const r = await fetch("/tasks", { ...options, method: "POST", body: JSON.stringify(data) });
         if (ticket !== epoch) return;
         conflict = !r.ok;
+        if (data === pending) {
+          accepted = r.ok;
+          if (r.status === 409) pending = undefined;
+        }
       }
       const response = await fetch("/tasks", options);
       if (ticket !== epoch) return;
@@ -94,15 +112,40 @@ export function deviceClient() {
       if (!response.ok) throw Error();
       const { tasks, target } = (await response.json()) as { tasks: Row[]; target: DeviceTask };
       if (ticket !== epoch) return;
+      if (pending) {
+        const original = tasks.find((row) => row.requestKey === pending?.key);
+        if (original) {
+          if (!accepted) recovered = original.goal;
+          pending = undefined;
+        }
+      }
       el("tasks").replaceChildren(...tasks.map(display));
-      el("target").textContent = JSON.stringify(target, null, 2);
-      el("create").onsubmit = (e) => {
+      el("target").textContent = JSON.stringify(pending ?? target, null, 2);
+      text.readOnly = !!pending;
+      text.value = pending?.text ?? "";
+      createButton.textContent = pending ? "按原请求重试" : "创建待批委托";
+      create.onsubmit = (e) => {
         e.preventDefault();
-        submit({ ...target, action: "write", text: text.value, expires: Date.now() + 300000 });
+        if (!ready || !navigator.onLine || recovered) return;
+        pending ??= {
+          ...target,
+          action: "write",
+          key: crypto.randomUUID(),
+          text: text.value,
+          expires: Date.now() + 300000,
+        };
+        void update(pending);
       };
-      el("create").hidden = false;
+      create.hidden = !!recovered;
+      another.hidden = !recovered;
       ready = true;
-      el("status").textContent = conflict ? "操作未接受，已刷新" : "已同步";
+      el("status").textContent = conflict
+        ? "操作未接受，已刷新"
+        : recovered
+          ? "原请求已创建，请核对任务"
+          : pending
+            ? "未查到原请求，请核对后重试"
+            : "已同步";
     } catch {
       if (ticket === epoch) el("status").textContent = "连接中断，请刷新核对";
     }
@@ -118,6 +161,11 @@ export function deviceClient() {
     void update();
   };
   el("refresh").onclick = () => void update();
+  another.onclick = () => {
+    if (!ready || !navigator.onLine || !recovered) return;
+    recovered = undefined;
+    void update();
+  };
   el("logout").onclick = logout;
   window.addEventListener("pagehide", logout);
   window.addEventListener("offline", () => {

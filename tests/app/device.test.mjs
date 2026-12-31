@@ -159,6 +159,89 @@ test("AC01.2 exact write, idempotency, stale decisions and one-use reads", (t) =
   assert.equal(api.reserve(), null);
 });
 
+test("AC01.2 CR01 expiry survives a wall-clock rollback and node reopen", async (t) => {
+  const f = setup(t);
+  const p = f.start();
+  let now = p.deadline,
+    inputs = 0,
+    redemptions = 0;
+  async function attempt() {
+    const db = new DatabaseSync(join(f.config.dir, "expired.db"));
+    try {
+      const guard = deviceGuard(
+        db,
+        { ...p, device: p.task.device, pairing: p.task.pairing },
+        f.privateKey,
+        {
+          connected: () => true,
+          matches: () => true,
+          redeem: async (permit, signature) => {
+            redemptions++;
+            return f.api.redeem(permit.goal, permit.connection, signature);
+          },
+        },
+        () => now,
+        () => 0,
+      );
+      return await guard.use(p, () => {
+        inputs++;
+        return hash("unexpected");
+      });
+    } finally {
+      db.close();
+    }
+  }
+  assert.equal(await attempt(), false);
+  now -= 100;
+  const retried = await attempt();
+  assert.deepEqual({ inputs, redemptions, retried }, { inputs: 0, redemptions: 0, retried: false });
+});
+
+for (const action of ["read", "write"]) {
+  test(`AC02.2 CR02 already connected before ${action} without another wake`, (t) => {
+    const f = setup(t);
+    f.connect("pair");
+    const { connection } = f.connect();
+    assert.equal(f.api.wake("desk", connection), false);
+    const goal = f.api.create(action === "read" ? f.task : f.write);
+    if (action === "write") {
+      assert.equal(f.api.reserve(), null);
+      f.change(goal, "approve");
+    }
+    const p = f.api.reserve();
+    assert.equal(p?.goal, goal);
+    assert.equal(p.connection, connection);
+    assert.equal(f.api.reserve(), null);
+  });
+}
+
+test("AC02.2 CR02 blocked wake resumes on original device only after reconciliation", (t) => {
+  const f = setup(t);
+  const first = f.start();
+  assert.equal(f.redeem(first), true);
+  f.api.disconnect("desk", first.connection);
+  const next = f.api.create({ ...f.task, key: "next" });
+  const cancelled = f.api.create({ ...f.task, key: "cancelled" });
+  const expired = f.api.create({ ...f.task, key: "expired", expires: f.task.expires - 89000 });
+  const { connection } = f.connect();
+  assert.equal(f.api.wake("desk", connection), false);
+  assert.equal(f.api.reserve(), null);
+  f.change(cancelled, "cancel");
+  f.advance(1000);
+  assert.equal(f.api.reconcile(first.goal, "missing"), false);
+  assert.equal(f.api.reserve(), null);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM run").get().n, 1);
+  assert.equal(f.api.reconcile(first.goal, f.confirm(first)), true);
+  const p = f.api.reserve();
+  assert.equal(p?.goal, next);
+  assert.equal(p.connection, connection);
+  assert.equal(f.api.view(cancelled).state, "cancelled");
+  assert.equal(f.api.view(expired).state, "stopped");
+  assert.equal(f.redeem(p), true);
+  assert.equal(f.api.reconcile(next, f.confirm(p)), true);
+  assert.equal(f.api.reserve(), null);
+});
+
 test("AC02.2 offline waiting, wrong device, cancellation and no empty runs", (t) => {
   const f = setup(t),
     { api, db } = f;
@@ -302,6 +385,23 @@ for (const race of ["ok", "takeover", "clock", "target", "disconnect", "crash"])
   });
 }
 
+test("AC02.2 CR02 worker matches approval from another store, ignores superseded connection", (t) => {
+  const f = setup(t);
+  f.connect("pair");
+  const stale = f.connect();
+  const web = f.open().api;
+  const goal = web.create(f.write);
+  const card = web.view(goal);
+  web.change(goal, card.revision, "approve", card.digest);
+  const worker = f.open().api;
+  const current = f.connect("connect", worker);
+  assert.equal(f.api.wake("desk", stale.connection), false);
+  assert.equal(f.api.reserve(), null);
+  const permit = worker.reserve();
+  assert.equal(permit?.goal, goal);
+  assert.equal(permit.connection, current.connection);
+});
+
 test("AC03 independent clients share owner state, stale approvals fail and responses are private", async (t) => {
   const f = setup(t, true);
   f.connect("pair");
@@ -350,6 +450,7 @@ test("AC03 independent clients share owner state, stale approvals fail and respo
   assert.equal(f.api.deliver(), true);
   const [last] = (await (await desktop()).json()).tasks;
   assert.equal(last.goal, goal);
+  assert.equal(last.requestKey, f.write.key);
   assert.equal(last.delivered, true);
   assert.equal(last.card, undefined);
   assert.equal(last.dot, card.dot);
