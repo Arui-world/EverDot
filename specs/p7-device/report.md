@@ -109,6 +109,16 @@ Linux x86_64、Node v24.22.3，从干净分支检出后叠加本轮代码与测�
 - [设备回归](../../tests/app/device.test.mjs) 46/46，含新增的 Windows-MCP 21 项。配合[独立模拟进程](../../tests/app/windows-mcp-peer.mjs)，通过 stdio 协商和调用，另经 IPC 让受控应用夹具写入独立 SQLite 记录。读、写、截图正例各调用和交付 1 次，并发及重连不重复。错误目标、越界、接管、伪造校验对象均无新增调用。超时、落盘后退出、错误响应、证据缺失或不一致均无成功交付。另验取消后只结算已有事实。测试夹具与应用记录均为合成证据。
 - V02 双进程 13/13，与设备回归合计 59/59。Linux 原故障矩阵五处各 10/10，合计 50/50。脚本化评测 4/4，批准、离线、漂移、恢复依次为 87、62、47、67 ms，P95 为 87 ms，模型调用与费用均为 0。该矩阵和评测沿用原合成执行器，不能计为 Windows-MCP 真机次数。
 
+## 登录与可信客户端规格增量
+
+在 [P7 167af4d](https://github.com/Arui-world/EverDot/commit/167af4d46f341e784eece240a252a174893edf30) 上核对了三端 D4、各入口 Bearer 校验与回环监听。[P8 e39a27d](https://github.com/Arui-world/EverDot/blob/e39a27d3c132046d8b8b7c9b3c1df29163354d4b/specs/p8-delivery/requirements.md) 已要求安装、恢复和原任务接续。[统一 UI #12](https://github.com/Arui-world/EverDot/pull/12) 在 91486e3 保留独立实例和令牌。尚缺首次认领、免重复登录和端级失效契约。
+
+本轮仅补 [R05 与六项验收](requirements.md#r05-验收增量)、[D5](design.md#可信客户端) 及[分工和前置验证](tasks.md#登录与可信客户端增量)。宿主证明、专属 HTTPS、时限及手机接入均为待审方案。未改业务代码、P8 或统一 UI，未开启新入口，未运行登录实验、应用测试或真机验证。
+
+规格自检覆盖首次确认、重开接续、扫码授权、退出撤销、审批隔离与旧视图清理。Linux、Node v24.22.3，工程检查与差异空白检查通过，工程测试 36/36 通过。
+
 ## 验收与交接
 
 规格基线为 af39f3d，SR01–03 已独立定向复核关闭。[Draft PR #10](https://github.com/Arui-world/EverDot/pull/10) 业务初审结论为 REQUEST_CHANGES。CR01–03 待独立定向复审，Windows-MCP 增量另待独立 AICR。CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。
+
+R05 独立规格审查待用户发起，范围为相对 167af4d 的身份增量及直接影响。V04–05、T06–08 未启动，原有审批与设备测试不能作为身份增量验收证据。
