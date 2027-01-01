@@ -201,24 +201,25 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
   function view(goal: string) {
     return tx((now) => {
       expire(now);
-      const c = get(goal);
-      return {
-        goal,
-        dot,
-        requestKey: c.request,
-        device: c.device,
-        operation: c.operation,
-        revoked: !!c.revoked,
-        delivered: !!db.prepare("SELECT 1 FROM visible WHERE event=?").get(c.event),
-        revision: c.revision,
-        state: c.state,
-        effect: c.status,
-        digest: c.digest,
-        ...(active(c, now) && !c.approved && c.state === "waiting_approval"
-          ? { card: task(c) }
-          : {}),
-      };
+      return describe(goal, now);
     });
+  }
+  function describe(goal: string, now: number) {
+    const c = get(goal);
+    return {
+      goal,
+      dot,
+      requestKey: c.request,
+      device: c.device,
+      operation: c.operation,
+      revoked: !!c.revoked,
+      delivered: !!db.prepare("SELECT 1 FROM visible WHERE event=?").get(c.event),
+      revision: c.revision,
+      state: c.state,
+      effect: c.status,
+      digest: c.digest,
+      ...(active(c, now) && !c.approved && c.state === "waiting_approval" ? { card: task(c) } : {}),
+    };
   }
   function change(
     goal: string,
@@ -527,6 +528,14 @@ export function devices(store: DeviceStore, lookup: Lookup, clock = Date.now) {
   }
   return {
     ...link,
+    // A session-bound GET must not stop or advance a Goal on the reader's behalf.
+    inspect: () =>
+      tx((now) =>
+        db
+          .prepare("SELECT goal FROM device_call WHERE authority=? ORDER BY rowid DESC")
+          .all(authority)
+          .map((r) => describe(String(r.goal), now)),
+      ),
     list: () =>
       tx(() =>
         db

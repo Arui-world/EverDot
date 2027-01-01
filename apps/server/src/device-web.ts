@@ -64,7 +64,12 @@ export function deviceWeb(
   );
   app.use("*", async (c, next) => {
     const raw = Buffer.from(c.req.header("authorization") ?? "");
-    if (raw.length !== expected.length || !timingSafeEqual(raw, expected) || !control.authorized())
+    if (
+      /(?:^|;)\s*__Host-everdot(?:-request)?=/.test(c.req.header("cookie") ?? "") ||
+      raw.length !== expected.length ||
+      !timingSafeEqual(raw, expected) ||
+      !control.authorized()
+    )
       return c.json({ error: "denied" }, 401);
     await next();
   });
@@ -76,27 +81,34 @@ export function deviceWeb(
       const data = flatJson(
         new TextDecoder("utf8", { fatal: true }).decode(await c.req.arrayBuffer()),
       );
-      if (!deviceId(data.key)) throw Error();
-      if (data.action === "write") {
-        const a = deviceTask(data);
-        for (const [k, v] of Object.entries(fixed)) if (data[k] !== v) throw Error();
-        return c.json({ goal: work.create(a) });
-      }
-      if (
-        !["approve", "deny", "cancel", "revoke"].includes(data.action) ||
-        Object.keys(data).length !== 5 ||
-        !deviceId(data.goal) ||
-        !Number.isSafeInteger(data.revision) ||
-        typeof data.digest !== "string"
-      )
-        throw Error();
-      work.change(data.goal, data.revision, data.action, data.digest, data.key);
-      return c.json({ goal: data.goal });
+      return c.json(deviceCommand(work, fixed, data));
     } catch {
       return c.json({ error: "invalid_or_stale" }, 409);
     }
   });
   return { app, control };
+}
+export function deviceCommand(
+  work: Pick<ReturnType<typeof devices>, "create" | "change">,
+  fixed: Parameters<typeof deviceWeb>[1],
+  data: ReturnType<typeof flatJson>,
+) {
+  if (!deviceId(data.key)) throw Error();
+  if (data.action === "write") {
+    const a = deviceTask(data);
+    for (const [k, v] of Object.entries(fixed)) if (data[k] !== v) throw Error();
+    return { goal: work.create(a) };
+  }
+  if (
+    !["approve", "deny", "cancel", "revoke"].includes(data.action) ||
+    Object.keys(data).length !== 5 ||
+    !deviceId(data.goal) ||
+    !Number.isSafeInteger(data.revision) ||
+    typeof data.digest !== "string"
+  )
+    throw Error();
+  work.change(data.goal, data.revision, data.action, data.digest, data.key);
+  return { goal: data.goal };
 }
 const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>设备委托 · EverDot</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="manifest" href="/manifest.webmanifest">

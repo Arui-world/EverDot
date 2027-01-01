@@ -48,3 +48,29 @@ node evals/runners/p7.mjs
 真实设备验收前，适配器不得提供输入或图像。失联、节点日志与应用证据不一致、回执缺失时，保留原操作键和未决状态。不可通过新建委托、重配或换设备重试。无权威终局时可能持续阻塞原 Inbox。实验完成后的临时目录不适合作为持久实例。
 
 设备控制库使用独立新目录和版本 11。回退时停止实验入口，既有实例继续使用原目录与原版本。需要保留现场时应整体保护控制库、节点库、独立应用记录和密钥，禁止用旧服务打开或降级新库。
+
+## R05 本机登录与可信客户端
+
+仅供 P7 隔离验证。常规入口未加载登录模块。实验不改系统信任库、DNS、部署、旧实例或个人及团队工作台。V05 手机接入仍关闭。
+
+### 复现
+
+Linux x86_64、Node 24、OpenSSL、NSS certutil、/usr/bin/chromium 及外置 Playwright。按本页开头的步骤安装并构建，按 Web 实验约定设置 EVERDOT_PLAYWRIGHT。实验使用临时 HOME、专属浏览器配置和回环 HTTPS，结束后清理。
+
+```sh
+node specs/p7-device/lab/v04.mjs
+node --test --test-reporter=spec tests/app/login.test.mjs
+node specs/p7-device/lab/login.mjs
+```
+
+[V04](../specs/p7-device/lab/v04.mjs) 独立验证 Linux 属主管理通道、双申请、浏览器存储及代次边界。[T06 集成实验](../specs/p7-device/lab/login.mjs) 在临时设备实例挂载实际登录 API，宿主通过私有 Unix 套接字确认。两端的测试页面、核对操作及代次切换都由合成夹具驱动，不代表正式安装器、手机或统一 UI 已验收。
+
+### 宿主与 UI 接口
+
+- 仅在隔离新实例由宿主调用 [loginWeb](../apps/server/src/login-web.ts)，显式初始化一次。传入已打开的设备控制库、固定任务目标和 [LoginHost](../apps/server/src/trusted-clients.ts)。实例取原 binding 的 Session 标识，属主须匹配 principal。普通重开不可重新初始化。只有独立受保护的宿主通道可访问 owner.pending、decide 和 reset，核对实例、申请编号、客户端类型和比对码后单独确认。网页不能获得该接口。
+- 宿主负责 TLS、证书、专用主机名及所有端口的隔离。exclusive 须每次确认独占来源。current 须在控制库事务内确认有效的活动实例、物理身份及备份外代次，owner 须核验管理通道的操作系统属主。禁止正式部署用实验桩替代。Cookie 不按端口隔离，无法保证来源独占时保持关闭。P8 切换须先停旧写者，提供更高代次并由属主确认，废止所有旧登录与未兑换申请。登录代次不能替代 P8 启动 PIN 或迁移门禁。
+- 全部请求使用同源 HTTPS、X-EverDot-Client 头（值为 v1）和浏览器托管 Cookie。POST 另需精确 Origin 和 application/json。禁止同时携带 Bearer。服务端只存申请凭据与登录凭据的摘要。申请、管理确认、兑换各自每实例每分钟最多 20 次。2 分钟申请期，空闲上限 7 天，绝对上限 30 天。后台查询不续期。
+- POST /login/request 仅传 kind（web、pwa 或 electron），显示实例和核对码。按返回 id 调用 POST /login/status、/login/cancel 或 /login/exchange。兑换响应丢失先查 GET /login，再按原申请查证，已消费不得重发。无法恢复时由其他受信端撤销该项，全部端遗失时宿主验证后 reset 再申请。
+- GET /login 返回当前上下文、到期时间与防跨站请求值。后续受保护请求传 X-Login-Context，写操作再传 X-Login-CSRF。GET /login/clients 列举本人客户端，POST /login/revoke 传其他客户端 id。POST /login/activity 仅用于明确的用户活动，POST /login/logout 退出当前端，两者请求体为空对象。GET、POST /tasks 沿用设备任务与精确审批契约。成功响应统一从 result 取值。超时不重放业务命令。
+- [客户端模块](../apps/server/src/login-client.ts)供后续统一 UI 使用。挂载时调用 attach，初次进入与恢复时先 recheck，通过后才能调用 protectedCall。每 30 秒前台重验，60 秒显示上限从请求发起时计。通知失效调用 lock，清理回调必须同步移除私有视图。离线退出仅持久保留待退出端的非秘密引用，重连先查证并完成原退出，未确认时不得宣称已退出服务端。无任何视图可自动复用已释放的响应。
+- 回退先停用专属入口并在可信宿主废止登录代次，保留审计和原任务。隔离实例不得降级为正式业务库。原 Bearer 入口保持独立，禁止失效后自动降级。
