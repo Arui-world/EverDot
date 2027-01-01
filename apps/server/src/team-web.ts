@@ -1,3 +1,4 @@
+import { brand, orbit, shell, icon } from "./shell.js";
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { supported } from "../../../packages/runtime/src/windows-peer.js";
@@ -130,13 +131,36 @@ export function teamApi(config: TeamConfig, init = false, wake = () => {}) {
 
 const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>团队 · EverDot</title><link rel="stylesheet" href="/team.css"><script defer src="/team.js"></script>
-<main><small>EverDot / 本机管理</small><h1>我的团队</h1>
-<form id="login"><input type="password" autocomplete="off" required placeholder="属主令牌" aria-label="属主令牌"><button>打开团队</button></form>
-<p role="status" id="status"></p>
-<section hidden><button id="refresh">刷新</button> <button id="logout">退出</button>
-<h2>Dot</h2><form id="createDot"><input name="name" required placeholder="名称" aria-label="Dot 名称"><input name="role" required placeholder="长期委托或角色" aria-label="角色"><button>新建独立记忆域的 Dot</button></form>
-<div id="dots"></div><h2>群聊</h2><form id="createGroup"><input name="name" required placeholder="群名" aria-label="群名"><button>建群</button></form><div id="groups"></div></section></main></html>`;
-const styles = `body{font:16px/1.6 system-ui;color:#163537;background:#f4f7f6}main{max-width:780px;margin:6vh auto;padding:16px}small{color:#346660}article{padding:16px;background:white;margin:12px 0;border-radius:12px;overflow-wrap:anywhere}input,button{font:inherit;padding:7px 12px;border:1px solid #bdceca;border-radius:8px;margin:4px;max-width:90%}button{background:#12645b;color:white;cursor:pointer}button:disabled{opacity:.5}#status{color:#973616}`;
+<main><p role="status" id="status"></p>
+<form id="login" class="gate">
+<div class="intro">${brand}${orbit}<small>团队协作工作台</small></div>
+<div class="connect"><h1>连接你的团队</h1><p>管理 Dot、群聊和协作权限。</p>
+<label>属主令牌<input type="password" autocomplete="off" required placeholder="输入属主令牌" aria-label="属主令牌"></label><button class="primary">打开团队 →</button><small>仅连接当前团队实例。</small></div></form>
+<section hidden>
+<aside>${brand}<button id="refresh" class="primary">${icon("M20 10a8 8 0 1 0 0 5M20 4v6h-6")}刷新团队</button>
+<nav><a href="#members">${icon("M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21a8 7 0 0 1 16 0")}我的 Dot</a>
+<a href="#rooms">${icon("M3 4h18v13H9l-6 4zM8 9h8M8 13h4")}群聊</a>
+<a id="toPanel" href="#panel" hidden>当前会话与工具</a></nav>
+<footer><small>团队实例</small><button id="logout">退出团队</button></footer></aside>
+<div class="content"><div class="heading"><div><small>工作台　/　本机管理</small><h1>我的团队</h1></div></div>
+<h2 id="members">我的 Dot</h2><form id="createDot"><input name="name" required placeholder="名称" aria-label="Dot 名称"><input name="role" required placeholder="长期委托或角色" aria-label="角色"><button class="primary">新建独立记忆域的 Dot</button></form>
+<div id="dots"></div><h2 id="rooms">群聊</h2><form id="createGroup"><input name="name" required placeholder="群名" aria-label="群名"><button class="primary">建群</button></form><div id="groups"></div><div id="panel"></div></div></section></main></html>`;
+const styles =
+  shell +
+  `
+.content{max-width:1300px}
+.content form{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0}
+.content input{flex:1 1 180px;width:auto;margin:0}
+article{margin:12px 0}
+article button,#panel button{margin:5px 4px;font-size:13px}
+#rooms,#panel{margin-top:32px}
+#panel{overflow-wrap:anywhere}
+#panel input{display:inline-block;margin:4px;width:auto}
+#dots:empty::before,#groups:empty::before{display:block;padding:24px;border:1px dashed #cdccdb;border-radius:14px;text-align:center;color:var(--muted)}
+#dots:empty::before{content:"还没有 Dot，填写名称和角色即可创建。"}
+#groups:empty::before{content:"暂无群聊"}
+:target{scroll-margin:30px}
+`;
 
 function client(stdio: boolean) {
   const get = (id: string) => document.getElementById(id) as HTMLElement;
@@ -151,8 +175,10 @@ function client(stdio: boolean) {
     b.onclick = action;
     parent.append(b);
   }
-  const panel = document.createElement("div");
-  section.append(panel);
+  const panel = get("panel");
+  new MutationObserver(() => {
+    get("toPanel").hidden = !panel.childElementCount;
+  }).observe(panel, { childList: true });
   type Dot = { id: string; name: string };
   let selection = 0;
   async function api(path: string, data?: unknown) {

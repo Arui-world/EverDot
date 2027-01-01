@@ -107,6 +107,9 @@ export function client() {
   }
   function disconnect() {
     clearNotes();
+    input("search").value = input("draft").value = "";
+    filter = "all";
+    for (const b of categories) b.querySelector("span")?.replaceChildren();
     epoch++;
     token = "";
     browser = false;
@@ -561,6 +564,21 @@ export function client() {
       ? `${names[name]}　${b.used} / ${b.limit}　预留 ${b.reserved} · 剩余 ${b.remaining}`
       : "";
   }
+  const categories = document.querySelectorAll<HTMLButtonElement>("[data-filter]");
+  function matches(g: Goal, category?: string) {
+    switch (category) {
+      case "pending":
+        return !!pending(g);
+      case "active":
+        return !closed(g);
+      case "closed":
+        return closed(g);
+      case "delivered":
+        return !g.restricted && g.delivery === "delivered";
+      default:
+        return true;
+    }
+  }
   async function refresh(force = false) {
     if (!token || busy) return;
     const view = epoch;
@@ -589,19 +607,29 @@ export function client() {
         modal("proof").close();
         el("proofText").replaceChildren();
       }
-      const items = goals.filter((g) =>
-        filter === "pending"
-          ? pending(g)
-          : filter === "active"
-            ? !closed(g)
-            : filter === "closed"
-              ? closed(g)
-              : true,
+      const query = input("search").value.trim().toLowerCase();
+      for (const b of categories) {
+        const active = filter === b.dataset.filter;
+        b.classList.toggle("chosen", active);
+        b.setAttribute("aria-pressed", String(active));
+        if (active) el("title").textContent = b.querySelector("strong")?.textContent ?? "";
+        b.querySelector("span")?.replaceChildren(
+          String(goals.filter((g) => matches(g, b.dataset.filter)).length),
+        );
+      }
+      const items = goals.filter(
+        (g) =>
+          matches(g, filter) &&
+          (!query || (!g.restricted && g.objective.toLowerCase().includes(query))),
       );
+      el("welcome").hidden = goals.length > 0 || filter !== "all" || !!query;
+      el("layout").hidden = !el("welcome").hidden;
+      el("memoryPanel").hidden = !data.memory;
       const chosen = items.find((g) => g.id === selected) ?? items[0];
       selected = chosen?.id ?? "";
       const signature = JSON.stringify([
         filter,
+        query,
         selected,
         goals.map((g) => [
           g.id,
@@ -619,16 +647,12 @@ export function client() {
         el("details").hidden = !chosen;
         if (!chosen) el("details").replaceChildren();
         if (!chosen)
-          add(
-            list,
-            "div",
-            goals.length ? "此分类暂无委托" : "还没有委托。新建一项，设置首次跟进时间。",
-            "empty",
-          );
+          add(list, "div", query ? "没有匹配的委托，试试其他关键词。" : "此分类暂无委托", "empty");
         for (const g of items) {
           const b = add(list, "button", "", g.id === selected ? "chosen" : "");
           add(b, "em", badge(g), pending(g) ? "attention" : "");
-          add(b, "b", g.objective ?? "已限制访问");
+          b.setAttribute("aria-current", String(g.id === selected));
+          add(b, "b", g.restricted ? "已限制访问" : g.objective);
           add(
             b,
             "small",
@@ -660,17 +684,32 @@ export function client() {
     void refresh(true);
   };
   el("logout").onclick = disconnect;
-  for (const b of document.querySelectorAll<HTMLButtonElement>("[data-filter]")) {
-    b.classList.toggle("chosen", filter === b.dataset.filter);
+  for (const b of categories) {
     b.onclick = () => {
       filter = b.dataset.filter ?? "all";
-      for (const item of el("filters").children) item.classList.toggle("chosen", item === b);
+      input("search").value = "";
       void refresh(true);
     };
   }
+  let searchTimer: number;
+  el("search").oninput = () => {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => void refresh(), 180);
+  };
+  el("compose").onsubmit = (e) => {
+    e.preventDefault();
+    if (input("objective").value !== input("draft").value) {
+      input("objective").value = input("draft").value;
+      input("objective").dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    el("new").click();
+  };
   el("new").onclick = () => {
     el("validation").textContent = "";
     modal("editor").showModal();
+  };
+  el("objective").oninput = () => {
+    if (!el("welcome").hidden) input("draft").value = input("objective").value;
   };
   el("close").onclick = () => modal("editor").close();
   el("dismiss").onclick = () => modal("proof").close();
@@ -725,6 +764,7 @@ export function client() {
     try {
       const result = await api("/goals", body);
       selected = result.id;
+      input("draft").value = "";
       creationKey = crypto.randomUUID();
       modal("editor").close();
       (el("create") as HTMLFormElement).reset();
