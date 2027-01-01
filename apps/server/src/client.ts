@@ -105,6 +105,18 @@ export function client() {
     el("error").textContent = message;
     el("error").hidden = !message;
   }
+  // Track the owner from request start, independently of the list selection.
+  let proof: { goal: string } | undefined;
+  function clearProof() {
+    proof = undefined;
+    modal("proof").close();
+    el("proofText").replaceChildren();
+  }
+  function beginProof(goal: string) {
+    const request = { goal };
+    proof = request;
+    return () => proof === request;
+  }
   function disconnect() {
     clearNotes();
     input("search").value = input("draft").value = "";
@@ -122,11 +134,11 @@ export function client() {
     el("board").hidden = true;
     el("details").replaceChildren();
     el("list").replaceChildren();
-    el("proofText").replaceChildren();
+    creationKey = crypto.randomUUID();
     el("presence").textContent = "未连接";
     el("mode").textContent = "本机工作台";
     modal("editor").close();
-    modal("proof").close();
+    clearProof();
     (el("create") as HTMLFormElement).reset();
     error();
   }
@@ -478,7 +490,9 @@ export function client() {
       );
     if (!browser && step?.evidence)
       button(box, "查看私有成果", async () => {
+        const current = beginProof(g.id);
         const e = await api(`/evidence/${step.evidence}`);
+        if (!current()) return;
         el("proofText").textContent = e.text;
         modal("proof").showModal();
       });
@@ -505,7 +519,9 @@ export function client() {
             item,
             "本期记忆使用记录",
             async () => {
+              const current = beginProof(g.id);
               const data = await api(`/memory/uses/${s.event}`);
+              if (!current()) return;
               el("proofText").textContent = JSON.stringify(data, null, 2);
               modal("proof").showModal();
             },
@@ -518,13 +534,15 @@ export function client() {
             item,
             o.type === "capture" ? "核对标题截图" : "查看活动说明",
             async () => {
+              const current = beginProof(g.id);
               const object = await api(`/goals/${g.id}/objects/${o.key}`);
+              if (!current()) return;
               if (object.digest !== o.digest || object.type !== o.type) throw Error("原件不匹配");
               const bytes = Uint8Array.from(atob(object.content), (x) => x.charCodeAt(0));
               const box = el("proofText");
               if (o.type === "capture") {
                 const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-                if (view !== epoch) {
+                if (!current()) {
                   bitmap.close();
                   return;
                 }
@@ -603,9 +621,8 @@ export function client() {
             ? "隔离实例"
             : "只读实例";
       el("private").hidden = !data.private;
-      if (goals.some((g) => g.restricted && g.id === selected)) {
-        modal("proof").close();
-        el("proofText").replaceChildren();
+      if (proof && !goals.some((g) => g.id === proof?.goal && !g.restricted && g.integrity)) {
+        clearProof();
       }
       const query = input("search").value.trim().toLowerCase();
       for (const b of categories) {
@@ -698,22 +715,22 @@ export function client() {
   };
   el("compose").onsubmit = (e) => {
     e.preventDefault();
-    if (input("objective").value !== input("draft").value) {
-      input("objective").value = input("draft").value;
-      input("objective").dispatchEvent(new Event("input", { bubbles: true }));
-    }
     el("new").click();
   };
   el("new").onclick = () => {
     el("validation").textContent = "";
     modal("editor").showModal();
   };
+  el("draft").oninput = () => {
+    input("objective").value = input("draft").value;
+    creationKey = crypto.randomUUID();
+  };
   el("objective").oninput = () => {
-    if (!el("welcome").hidden) input("draft").value = input("objective").value;
+    input("draft").value = input("objective").value;
   };
   el("close").onclick = () => modal("editor").close();
-  el("dismiss").onclick = () => modal("proof").close();
-  modal("proof").onclose = () => el("proofText").replaceChildren();
+  el("dismiss").onclick = clearProof;
+  modal("proof").oncancel = clearProof;
   el("count").oninput = () => {
     el("multi").hidden = Number(input("count").value) <= 1;
   };
@@ -763,6 +780,11 @@ export function client() {
         };
     try {
       const result = await api("/goals", body);
+      // Every edit rotates the idempotency key, including edits outside the dialog.
+      if (creationKey !== body.key) {
+        await refresh();
+        return;
+      }
       selected = result.id;
       input("draft").value = "";
       creationKey = crypto.randomUUID();
@@ -773,6 +795,7 @@ export function client() {
       el("textLabel").hidden = true;
       (el("filters").firstElementChild as HTMLButtonElement).click();
     } catch (err) {
+      if (creationKey !== body.key) return;
       el("validation").textContent = err instanceof Error ? err.message : "创建失败";
     }
   };
