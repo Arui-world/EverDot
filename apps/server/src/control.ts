@@ -22,6 +22,8 @@ import { ledger } from "../../../packages/worker/src/ledger.js";
 import { vault, type Keys } from "../../../packages/evidence/src/vault.js";
 import { policy } from "../../../packages/core/src/approval.js";
 import { admission, type Message } from "../../../packages/core/src/message.js";
+import { setupDevices } from "./device-schema.js";
+import { devicePolicy } from "../../../packages/core/src/device.js";
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
@@ -85,7 +87,19 @@ export function openMemoryControl(config: Config, init = false) {
   if (!config.keys) throw Error("memory keys required");
   return connect(config, undefined, init);
 }
-function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
+// Not registered by main.ts. Only the device worker may use this store.
+export function deviceStore(config: Config, initialize = false) {
+  if (!config.keys || typeof initialize !== "boolean") throw Error("device keys required");
+  const objects = vault(config.dir, config.keys);
+  const { db, session, authorized, write, verifyOriginal } = connect(
+    config,
+    undefined,
+    undefined,
+    initialize,
+  );
+  return { db, session, authorized, write, verifyOriginal, objects, deviceMode: true as const };
+}
+function connect(config: Config, initialize?: boolean, memoryInit?: boolean, deviceInit?: boolean) {
   const { dir, token, principal, dot, chat } = config;
   if (readdirSync(dir).includes(".collaboration-instance"))
     throw Error("collaboration instance only");
@@ -117,11 +131,16 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
     }
   }
   const path = join(dir, "control.db");
-  const db = new DatabaseSync(browser || memoryDir ? `${pathToFileURL(path).href}?mode=rw` : path);
+  const devices = deviceInit !== undefined;
+  if (deviceInit && readdirSync(dir).length) throw Error("new device directory required");
+  const db = new DatabaseSync(
+    browser || memoryDir || deviceInit === false ? `${pathToFileURL(path).href}?mode=rw` : path,
+  );
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
     const session = transaction(db, () => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (devices && version !== (deviceInit ? 0 : 11)) throw Error("wrong device schema");
       if (memoryDir && version !== (memoryInit ? 0 : 9)) throw Error("wrong memory schema");
       if (browser && version !== (initialize ? 0 : 8)) throw Error("incompatible browser database");
       if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
@@ -132,7 +151,7 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
       } else if (
         typeof version !== "number" ||
         version < 1 ||
-        version > (memoryDir ? 9 : browser ? 8 : 7)
+        version > (devices ? 11 : memoryDir ? 9 : browser ? 8 : 7)
       )
         throw Error("Incompatible control database");
       if (version === 0 || version === 1)
@@ -185,6 +204,7 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         PRAGMA user_version=5;`);
       if (version < 6) migrate(db, version === 0, !!objects);
       if (version < 7) migrateGoals(db);
+      if (deviceInit) setupDevices(db);
       if (memoryDir) workspace = setup(db, memoryDir.identity, !!memoryInit);
       if (browser) {
         if (initialize) setupBrowser(db, browser.binding);
@@ -192,7 +212,15 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
       }
       if (
         db.prepare("SELECT mode FROM installation WHERE id=1").get()?.mode !==
-        (memoryDir ? memoryPolicy : browser ? browserPolicy : objects ? policy : "readonly")
+        (devices
+          ? devicePolicy
+          : memoryDir
+            ? memoryPolicy
+            : browser
+              ? browserPolicy
+              : objects
+                ? policy
+                : "readonly")
       )
         throw Error("mode mismatch");
       const row = db
@@ -201,7 +229,11 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         )
         .get(principal, dot, chat, verifier);
       if (objects)
-        checkKeyRing(db, objects.identifiers, memoryDir ? !!memoryInit : !browser || !!initialize);
+        checkKeyRing(
+          db,
+          objects.identifiers,
+          devices ? !!deviceInit : memoryDir ? !!memoryInit : !browser || !!initialize,
+        );
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
@@ -257,9 +289,10 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         verifyOriginal(join(dir, `${session}.sqlite`), session, row),
       browser:
         browser && config.keys ? { ...browser, vault: browserVault(dir, config.keys) } : undefined,
-      approvals: objects
-        ? ledger(db, (fn) => transaction(db, fn), session, objects, browser, memory)
-        : undefined,
+      approvals:
+        objects && !devices
+          ? ledger(db, (fn) => transaction(db, fn), session, objects, browser, memory)
+          : undefined,
       authorized,
       write: <T>(fn: () => T) => transaction(db, fn),
     };

@@ -6,6 +6,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { claimGoal, GoalEvidenceConflict, GoalInactive, type Work } from "./goals.js";
 import type { Ledger } from "./ledger.js";
 export type Store = {
+  deviceMode?: true;
+  deviceDelivery?: (event: string) => boolean;
   memory?: import("../../memory/src/store.js").Memory;
   approvals?: Ledger;
   browser?: {
@@ -49,9 +51,9 @@ export function nextCandidate(store: Store, clock = Date.now, exclude = "") {
       LEFT JOIN intent i ON i.event=e.id LEFT JOIN approval a ON a.id=i.id
       WHERE e.box=1 AND e.id<>? AND e.state NOT IN ('done','failed') AND
       (s.event IS NULL OR (g.state IN ('ready','running','waiting_approval') AND
-       NOT (coalesce(a.parked,0)=1 AND a.state='pending')))
+       NOT (coalesce(a.parked,0)=1 AND a.state='pending') AND (?=0 OR g.state<>'waiting_approval')))
       ORDER BY (e.state='claimed') DESC,e.seq LIMIT 1`)
-    .get(exclude);
+    .get(exclude, Number(!!store.deviceMode));
   if (!row || row.state === "review") return null;
   if (store.approvals) {
     const card = store.approvals.byEvent(row.id as string);
