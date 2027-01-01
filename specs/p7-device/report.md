@@ -117,8 +117,22 @@ Linux x86_64、Node v24.22.3，从干净分支检出后叠加本轮代码与测�
 
 规格自检覆盖首次确认、重开接续、扫码授权、退出撤销、审批隔离与旧视图清理。Linux、Node v24.22.3，工程检查与差异空白检查通过，工程测试 36/36 通过。
 
+## 增量审查修复自检
+
+用户反馈 [026567d → ed14ca4](https://github.com/Arui-world/EverDot/compare/026567de5e6c616c6809531802d56c9fa6b83efa...ed14ca49e8514351d09958bd1216c9984d78c3ec) 独立只读审查为 **REQUEST_CHANGES**，原 CR01–03 定向复审通过。以下三项为作者修订，未自行复审。
+
+对照上游固定版本的 [标签解析](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/tools/input.py)、[快照结构](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/tools/_snapshot_helpers.py)、[窗口表](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/desktop/window_list.py)及[字段格式](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/tree/views.py)。在隔离副本构建 ed14ca4，原 Windows-MCP 21/21 通过。模拟对端改为要求进程内已有快照且返回包含元数据的窗口树，原读写正例均失败，截图对照成功。
+
+- **CR04** 原版本在新连接执行 Type 时已核销 1 次。修订后不自动补读，独立读许可成功后才在同一进程保留一次写入准备状态。写入另行审批，重验节点守卫、身份、连接、目标快照、窗口句柄及标签。新连接、重连、换标签、换窗口或换快照的写许可核销和 Type 调用均 0。合法对照按两个操作键分别核销、对账及交付。
+- **CR05** 原版拒绝带元数据的正确快照，却接受碰巧等于字段的裸文本。现以获准窗口内唯一指定编辑框的值核对独立记录。常规及缩进变体均成功。重复、邻控件、错值、错句柄、裸文本或无指定窗口时均无签名回执及交付。补验发现仅凭同名同值无法排除邻窗，已加入句柄反例并验证由失败转通过。仅支持[受控模板](../../docs/p7-local.md#windows-mcp-隔离适配)，未验证真实桌面。
+- **SR04** [验收时序](requirements.md#ac044ac046-撤销与在途响应sr04)分开记录撤销提交、读取放行、通知或失效拒绝、渲染及锁定。服务端立即拒绝新访问，已放行响应在客户端获知失效后不得回填。发现失联立即锁定，通知缺失时保留 60 秒上限。仅规格自检，未实施登录或运行登录实验。
+
+Linux x86_64、Node v24.22.3，按锁离线安装。格式、Lint、类型、构建、工程检查、工程测试 36/36 和差异空白检查通过。全套应用 37 个文件 423 项通过。随后补充窗口句柄校验，重建并复跑全部受影响用例，设备 58/58（含 Windows-MCP 33/33）、V02 双进程 13/13。核对其余编译产物与应用测试文件一致，复用未受影响项。Linux 合成强杀五组各 10/10，脚本化评测 4/4，P95 159 ms，模型调用及费用均 0。以上均不计入 Windows 真机验收。
+
 ## 验收与交接
 
-规格基线为 af39f3d，SR01–03 已独立定向复核关闭。[Draft PR #10](https://github.com/Arui-world/EverDot/pull/10) 业务初审结论为 REQUEST_CHANGES。CR01–03 待独立定向复审，Windows-MCP 增量另待独立 AICR。CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。
+规格基线为 af39f3d，SR01–03 与 CR01–03 均已独立定向复核关闭。[Draft PR #10](https://github.com/Arui-world/EverDot/pull/10) 增量审查结论为 REQUEST_CHANGES。仅 CR04、CR05、SR04 相对 ed14ca4 的修订及直接影响待用户发起独立定向复审。CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。
 
-R05 独立规格审查待用户发起，范围为相对 167af4d 的身份增量及直接影响。V04–05、T06–08 未启动，原有审批与设备测试不能作为身份增量验收证据。
+R05 的 V04–05、T06–08 未启动，原有审批与设备测试不能作为身份增量验收证据。
+
+本地交接以 ed14ca4 为比较基线，用 `git diff ed14ca4 -- docs/p7-local.md packages/computer/src/windows-mcp.ts specs/p7-device tests/app/device.test.mjs tests/app/windows-mcp-peer.mjs` 查看八份文件的修订。未提交时须在同一工作区核对，远端已审版本不包含本地差异。

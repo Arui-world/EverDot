@@ -492,8 +492,16 @@ function mcpLab(t, fault = "", action = "write") {
       : action === "read"
         ? f.task
         : { ...f.task, action, x: 4, y: 7, width: 1, height: 1 };
-  function bind() {
-    permit = f.start(task);
+  function bind(request = task) {
+    checks = 0;
+    if (guard) {
+      const goal = f.api.create(request);
+      f.change(goal, "approve");
+      permit = f.api.reserve();
+      assert.equal(permit.goal, goal);
+      return { permit, guard };
+    }
+    permit = f.start(request);
     const db = new DatabaseSync(join(dir, "node.db"));
     f.connections.add(db);
     guard = deviceGuard(
@@ -505,7 +513,7 @@ function mcpLab(t, fault = "", action = "write") {
         matches: (p) => p.operation === permit.operation && targetOf(p) === targetOf(permit),
         redeem: async (p, sig) => {
           const ok = f.api.redeem(p.goal, p.connection, sig);
-          if (fault === "stop") guard.takeover();
+          if (fault === "stop" && p.task.action === "write") guard.takeover();
           return ok;
         },
       },
@@ -515,23 +523,26 @@ function mcpLab(t, fault = "", action = "write") {
   const host = {
     scope(p) {
       if (p.operation !== permit.operation) return;
+      const action = p.task.action;
+      const writing = action === "write";
       checks++;
-      if (fault === "drift" && checks === 2) return;
-      if (fault === "takeover" && checks === 2) guard.takeover();
+      if (writing && fault === "drift" && checks === 2) return;
+      if (writing && fault === "takeover" && checks === 2) guard.takeover();
       return {
-        target: fault === "target" ? hash("neighbor") : targetOf(permit),
+        target: writing && fault === "target" ? hash("neighbor") : targetOf(permit),
         operation: permit.operation,
         digest: permit.digest,
         action,
-        label: 7,
-        window: 501,
+        label: writing && fault === "staleLabel" ? 8 : 7,
+        window: writing && fault === "staleWindow" ? 502 : 501,
         region: fault === "region" ? [0, 0, 8, 8] : region,
       };
     },
     evidence(operation) {
       const entry = app.prepare("SELECT * FROM journal WHERE operation=?").get(operation);
       if (!entry) return;
-      if (fault === "late-cancel") f.change(permit.goal, "cancel");
+      const action = permit.task.action;
+      if (action === "write" && fault === "late-cancel") f.change(permit.goal, "cancel");
       const record = {
         ...entry,
         count: 1,
@@ -571,7 +582,7 @@ function mcpLab(t, fault = "", action = "write") {
       let content;
       if (permit && action === "write" && name === "Type" && args.label === 7)
         content = hash(fault === "conflict" ? "wrong" : args.text);
-      if (permit && action === "read" && name === "Snapshot" && args.window === 501)
+      if (permit?.task.action === "read" && name === "Snapshot" && args.window === 501)
         content = hash("sample");
       if (
         permit &&
@@ -610,8 +621,35 @@ function mcpLab(t, fault = "", action = "write") {
       host,
     );
   }
-  return { api: f.api, connect, bind, calls, pixels };
+  async function prepare(mcp) {
+    if (action !== "write") return;
+    assert.equal(mcp.supports("write"), false);
+    const { permit: read, guard } = bind({
+      ...f.task,
+      key: "priorRead",
+      snapshot: fault === "staleFrame" ? hash("previous") : f.task.snapshot,
+    });
+    assert.equal(await mcp.execute(guard, read), true);
+    assert.equal(f.api.reconcile(read.goal, guard.receipt(read.operation)), true);
+    assert.equal(f.api.deliver(), true);
+    assert.equal(mcp.supports("read"), false);
+    assert.deepEqual(calls(), [snapshotCall]);
+  }
+  const redeemed = () =>
+    f.db.prepare("SELECT redeemed FROM device_call WHERE operation=?").get(permit.operation)
+      .redeemed;
+  return { api: f.api, connect, prepare, bind, calls, pixels, redeemed };
 }
+const snapshotCall = {
+  name: "Snapshot",
+  arguments: {
+    window: 501,
+    use_vision: false,
+    use_annotation: false,
+    use_dom: false,
+    use_ui_tree: true,
+  },
+};
 for (const [action, name, args] of [
   [
     "write",
@@ -626,8 +664,9 @@ for (const [action, name, args] of [
   ["capture", "Screenshot", { region: [4, 7, 5, 8], use_annotation: false }],
 ]) {
   test(`AC02.1 Windows-MCP synthetic ${name} binds exact arguments, receipt and one delivery`, async (t) => {
-    const { connect, bind, api, calls, pixels } = mcpLab(t, "", action);
+    const { connect, prepare, bind, api, calls, pixels } = mcpLab(t, "", action);
     const mcp = await connect();
+    await prepare(mcp);
     assert.ok(mcp.supports(action));
     for (const invalid of ["click", "PowerShell", "Click"])
       assert.equal(mcp.supports(invalid), false);
@@ -636,7 +675,10 @@ for (const [action, name, args] of [
     assert.equal(await mcp.execute(guard, p), false);
     assert.equal(await first, true);
     assert.equal(await (await connect()).execute(guard, p), false);
-    assert.deepEqual(calls(), [{ name, arguments: args }]);
+    assert.deepEqual(calls(), [
+      ...(action === "write" ? [snapshotCall] : []),
+      { name, arguments: args },
+    ]);
     const receipt = guard.receipt(p.operation);
     assert.ok(receipt);
     assert.equal(api.reconcile(p.goal, receipt, action === "capture" ? pixels : undefined), true);
@@ -646,6 +688,53 @@ for (const [action, name, args] of [
     assert.equal(api.view(p.goal).delivered, true);
     if (action === "capture")
       assert.equal(api.readCapture(p.goal, p.operation), pixels.toString("base64"));
+  });
+}
+for (const fault of ["cold", "reconnect", "staleLabel", "staleWindow", "staleFrame"]) {
+  test(`AC01.2 Windows-MCP CR04 ${fault} blocks Type before redemption`, async (t) => {
+    const { connect, prepare, bind, calls, redeemed } = mcpLab(t, fault);
+    let mcp = await connect();
+    if (fault !== "cold") await prepare(mcp);
+    if (fault === "reconnect") {
+      mcp.close();
+      mcp = await connect();
+    }
+    const { guard, permit } = bind();
+    assert.equal(await mcp.execute(guard, permit), false);
+    assert.equal(redeemed(), 0);
+    assert.deepEqual(calls(), fault === "cold" ? [] : [snapshotCall]);
+    assert.equal(guard.receipt(permit.operation), null);
+  });
+}
+test("AC02.1 Windows-MCP CR05 indented tree certifies the field independently of metadata", async (t) => {
+  const { connect, bind, calls, api } = mcpLab(t, "indent", "read");
+  const mcp = await connect();
+  const { guard, permit } = bind();
+  assert.equal(await mcp.execute(guard, permit), true);
+  assert.deepEqual(calls(), [snapshotCall]);
+  assert.equal(api.reconcile(permit.goal, guard.receipt(permit.operation)), true);
+  assert.equal(api.deliver(), true);
+  assert.equal(api.deliver(), false);
+  mcp.close();
+});
+for (const fault of [
+  "duplicateField",
+  "neighbor",
+  "wrongValue",
+  "wrongHandle",
+  "noField",
+  "unscoped",
+]) {
+  test(`AC02.1 Windows-MCP CR05 ${fault} cannot certify a field or prepare Type`, async (t) => {
+    const { connect, bind, calls, api } = mcpLab(t, fault, "read");
+    const mcp = await connect();
+    const { guard, permit } = bind();
+    assert.equal(await mcp.execute(guard, permit), false);
+    assert.equal(mcp.supports("write"), false);
+    assert.equal(guard.receipt(permit.operation), null);
+    assert.deepEqual(calls(), [snapshotCall]);
+    assert.equal(api.view(permit.goal).effect, "unknown");
+    assert.equal(api.deliver(), false);
   });
 }
 for (const fault of ["peer", "schema", "duplicate"]) {
@@ -672,12 +761,13 @@ for (const fault of [
 ]) {
   test(`AC02.3 Windows-MCP ${fault} never retries or delivers an uncertain effect`, async (t) => {
     const before = ["target", "region", "drift", "stop", "takeover"].includes(fault);
-    const { connect, bind, api, calls } = mcpLab(
+    const { connect, prepare, bind, api, calls } = mcpLab(
       t,
       fault,
       ["region", "wrong-image"].includes(fault) ? "capture" : "write",
     );
     const mcp = await connect();
+    await prepare(mcp);
     const { guard, permit: p } = bind();
     assert.equal(await mcp.execute(guard, p), false);
     assert.equal(guard.receipt(p.operation), null);
@@ -685,21 +775,24 @@ for (const fault of [
     assert.equal(api.deliver(), false);
     assert.equal(api.reserve(), null);
     if (!before) assert.equal(await (await connect()).execute(guard, p), false);
-    assert.equal(calls().length, before ? 0 : 1);
+    const prior = p.task.action === "write" ? 1 : 0;
+    assert.equal(calls().length, prior + (before ? 0 : 1));
   });
 }
 test("AC01.1 Windows-MCP refuses a substituted guard even with a real permit", async (t) => {
-  const { connect, bind, calls, api } = mcpLab(t);
+  const { connect, prepare, bind, calls, api } = mcpLab(t);
   const mcp = await connect();
+  await prepare(mcp);
   const { permit } = bind();
   const fake = { use: (p, apply) => apply(p).completion };
   assert.equal(await mcp.execute(fake, permit), false);
-  assert.deepEqual(calls(), []);
+  assert.deepEqual(calls(), [snapshotCall]);
   assert.equal(api.view(permit.goal).effect, "unknown");
 });
 test("AC02.2 Windows-MCP cancellation after the effect permits settlement only", async (t) => {
-  const { connect, bind, calls, api } = mcpLab(t, "late-cancel");
+  const { connect, prepare, bind, calls, api } = mcpLab(t, "late-cancel");
   const mcp = await connect();
+  await prepare(mcp);
   const { guard, permit: p } = bind();
   assert.equal(await mcp.execute(guard, p), true);
   const receipt = guard.receipt(p.operation);
@@ -709,5 +802,8 @@ test("AC02.2 Windows-MCP cancellation after the effect permits settlement only",
   assert.equal(api.view(p.goal).effect, "confirmed");
   assert.equal(api.deliver(), false);
   assert.equal(api.reserve(), null);
-  assert.equal(calls().length, 1);
+  assert.deepEqual(
+    calls().map((call) => call.name),
+    ["Snapshot", "Type"],
+  );
 });

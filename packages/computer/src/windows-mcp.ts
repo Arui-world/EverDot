@@ -7,8 +7,8 @@ import { checkedCapture, type CaptureProof } from "../../evidence/src/device.js"
 import { hash } from "../../evidence/src/vault.js";
 import { type deviceGuard, isDeviceGuard } from "./device-guard.js";
 
-// One owned, pre-attested stdio pair per operation. Never accept a command,
-// an endpoint or a process environment from a DeviceTask.
+// One exclusive peer for a read and at most one separately approved Type,
+// or for one capture. DeviceTask never supplies commands, endpoints or env.
 export type WindowsPeer = {
   input: Writable;
   output: Readable;
@@ -132,7 +132,7 @@ type Action = DeviceTask["action"];
 const names = { read: "Snapshot", write: "Type", capture: "Screenshot" } as const;
 type Scope = { target: string; operation: string; digest: string } & (
   | { action: "read"; window: number }
-  | { action: "write"; label: number }
+  | { action: "write"; window: number; label: number }
   | { action: "capture"; region: [number, number, number, number] }
 );
 type Host = {
@@ -151,7 +151,26 @@ type Profile = {
   schemas: Partial<Record<Action, string>>;
   timeoutMs: number;
 };
-function parameters(p: DevicePermit, scope: Scope | undefined) {
+type Prepared = {
+  guard: ReturnType<typeof deviceGuard>;
+  binding: string;
+  label: number;
+  expires: number;
+};
+function binding(p: DevicePermit, window: number) {
+  return JSON.stringify([
+    p.owner,
+    p.dot,
+    p.session,
+    p.authority,
+    p.connection,
+    p.task.device,
+    p.task.pairing,
+    targetOf(p),
+    window,
+  ]);
+}
+function parameters(p: DevicePermit, scope: Scope | undefined, prior?: Prepared) {
   const task = deviceTask(p.task);
   if (
     !scope ||
@@ -177,8 +196,10 @@ function parameters(p: DevicePermit, scope: Scope | undefined) {
   if (
     task.action === "write" &&
     scope.action === "write" &&
-    Number.isSafeInteger(scope.label) &&
-    scope.label >= 0
+    prior &&
+    Date.now() < prior.expires &&
+    prior.binding === binding(p, scope.window) &&
+    prior.label === scope.label
   ) {
     return {
       label: scope.label,
@@ -195,7 +216,47 @@ function parameters(p: DevicePermit, scope: Scope | undefined) {
   }
 }
 
-function effect(p: DevicePermit, result: Json, host: Host) {
+// Narrow 0.9.1 controlled-app profile. Match the sole named edit in the
+// window tree, never a substring in metadata, diagnostics or another control.
+function field(text: string, window: number | undefined, control: string, expected: string) {
+  const parts = text.split(/\n *UI Tree:\n/);
+  const [header, tree] = parts;
+  const sections = header?.split("\nCaptured Window:\n");
+  const table = sections?.[1]?.trim().split("\n");
+  if (
+    parts.length !== 2 ||
+    !header?.startsWith("Cursor Position: ") ||
+    sections?.length !== 2 ||
+    table?.length !== 3 ||
+    table[0]?.trim().split(/\s+/).at(-1) !== "Handle" ||
+    !window ||
+    table[2]?.trim().split(/\s+/).at(-1) !== String(window) ||
+    !tree
+  )
+    throw Error("invalid snapshot");
+  const lines = tree.split("\n");
+  const row = lines.pop();
+  if (
+    !row ||
+    lines.some((line) => !/^ *desktop$/.test(line) && !/^[ │]*[└├]── window "[^"]*"$/.test(line))
+  )
+    throw Error("invalid tree");
+  const match =
+    /^[ │]*[└├]── \[#(\d+)\] \(-?\d+,-?\d+\) edit "([a-zA-Z0-9_-]+)" {2}\[action: fill\] {2}(?:\[focused\] {2})?\[value:"([^"\\\r\n]+)"\]$/.exec(
+      row,
+    );
+  if (
+    !match ||
+    !Number.isSafeInteger(Number(match[1])) ||
+    match[2] !== control ||
+    !match[3] ||
+    hash(match[3]) !== expected
+  )
+    throw Error("unverified field");
+  return Number(match[1]);
+}
+
+function effect(p: DevicePermit, result: Json, host: Host, window?: number) {
   const { content, isError } = result;
   if (
     (isError !== undefined && isError !== false) ||
@@ -237,12 +298,13 @@ function effect(p: DevicePermit, result: Json, host: Host) {
       blocks.length !== 1 ||
       block?.type !== "text" ||
       typeof block.text !== "string" ||
-      !block.text ||
-      (p.task.action === "read" && hash(block.text) !== evidence.record.content)
+      !block.text
     )
       throw Error("unknown effect");
+    if (p.task.action === "read")
+      return { digest, label: field(block.text, window, p.task.control, evidence.record.content) };
   }
-  return digest;
+  return { digest };
 }
 
 // Only this module can issue a pending completion, after a synchronous send.
@@ -288,43 +350,74 @@ export async function connectWindowsMcp(peer: WindowsPeer, profile: Profile, hos
         throw Error();
       supported.add(action);
     }
-    if (!supported.size || !io.connected()) throw Error();
+    if (!supported.size || (supported.has("write") && !supported.has("read")) || !io.connected())
+      throw Error();
   } catch {
     io.close();
     throw Error("Windows-MCP negotiation failed");
   }
-  let used = false;
+  let busy = false;
+  let prepared: Prepared | undefined;
+  function ready(action: Action, snapshot?: Prepared) {
+    return (
+      io.connected() &&
+      supported.has(action) &&
+      (snapshot ? action === "write" && Date.now() < snapshot.expires : action !== "write")
+    );
+  }
   return {
     close: io.close,
-    supports: (action: Action) => !used && io.connected() && supported.has(action),
+    supports: (action: Action) => !busy && ready(action, prepared),
     async execute(guard: ReturnType<typeof deviceGuard>, input: DevicePermit) {
-      if (used) return false;
-      used = true;
+      if (busy) return false;
+      busy = true;
+      const prior = prepared;
+      prepared = undefined;
       try {
-        if (!isDeviceGuard(guard)) return false;
+        if (!isDeviceGuard(guard) || (prior && prior.guard !== guard)) return false;
         const p = structuredClone(input);
         Object.freeze(p.task);
         Object.freeze(p);
-        if (!io.connected() || !supported.has(p.task.action)) return false;
-        const initial = parameters(p, host.scope(p));
+        if (!ready(p.task.action, prior)) return false;
+        const initial = parameters(p, host.scope(p), prior);
         if (!initial) return false;
-        return await guard.use(
+        let label: number | undefined;
+        const ok = await guard.use(
           p,
           (permit) => {
             if (!io.connected() || Date.now() >= Math.min(permit.deadline, permit.task.expires))
               throw Error("lost Windows-MCP scope");
             const response = io.call(names[permit.task.action], initial);
-            return new Submitted(response.then((reply) => effect(permit, reply, host)));
+            return new Submitted(
+              response.then((reply) => {
+                const result = effect(permit, reply, host, initial.window);
+                label = result.label;
+                return result.digest;
+              }),
+            );
           },
           (permit) =>
-            JSON.stringify(initial) === JSON.stringify(parameters(permit, host.scope(permit))),
+            JSON.stringify(initial) ===
+            JSON.stringify(parameters(permit, host.scope(permit), prior)),
         );
+        // A successful, separately authorized read primes this process only.
+        // No implicit observation or fallback coordinates for a write permit.
+        if (
+          ok &&
+          label !== undefined &&
+          initial.window !== undefined &&
+          supported.has("write") &&
+          io.connected()
+        )
+          prepared = { guard, binding: binding(p, initial.window), label, expires: p.task.expires };
+        return ok;
       } catch {
         // A failed exchange never implies absence. Keep the original action
         // unresolved and do not expose peer output to logs or another task.
         return false;
       } finally {
-        io.close();
+        busy = false;
+        if (!prepared) io.close();
       }
     },
   };
