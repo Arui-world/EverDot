@@ -1,4 +1,5 @@
 import { memory as createMemory } from "../../../packages/memory/src/store.js";
+import { activeGuard, marker as generation } from "./generation.js";
 import { memoryPolicy } from "../../../packages/core/src/memory.js";
 import { marker, memoryRoot, setup } from "../../../packages/memory/src/schema.js";
 import {
@@ -73,6 +74,8 @@ export type Config = {
   chat: string;
   keys?: Keys;
   auditor?: { token: string; expires: number; content: boolean; session: string };
+  guard?: (db: DatabaseSync) => boolean;
+  host?: string;
 };
 export function openControl(config: Config) {
   return connect(config);
@@ -87,6 +90,9 @@ export function openMemoryControl(config: Config, init = false) {
 }
 function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
   const { dir, token, principal, dot, chat } = config;
+  const guard = config.guard;
+  if (!config.guard && readdirSync(dir).includes("delivery-host.db"))
+    throw Error("delivery profile required");
   if (readdirSync(dir).includes(".collaboration-instance"))
     throw Error("collaboration instance only");
   if (
@@ -117,11 +123,15 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
     }
   }
   const path = join(dir, "control.db");
-  const db = new DatabaseSync(browser || memoryDir ? `${pathToFileURL(path).href}?mode=rw` : path);
+  const db = new DatabaseSync(
+    browser || memoryDir || config.guard ? `${pathToFileURL(path).href}?mode=rw` : path,
+  );
   try {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;");
     const session = transaction(db, () => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if ((guard || generation(db) !== 0) && !activeGuard(guard, db))
+        throw Error("incompatible delivery instance");
       if (memoryDir && version !== (memoryInit ? 0 : 9)) throw Error("wrong memory schema");
       if (browser && version !== (initialize ? 0 : 8)) throw Error("incompatible browser database");
       if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
@@ -201,7 +211,11 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         )
         .get(principal, dot, chat, verifier);
       if (objects)
-        checkKeyRing(db, objects.identifiers, memoryDir ? !!memoryInit : !browser || !!initialize);
+        checkKeyRing(
+          db,
+          objects.identifiers,
+          !config.guard && (memoryDir ? !!memoryInit : !browser || !!initialize),
+        );
       if (!row || typeof row.session !== "string" || !/^[a-f0-9-]{36}$/.test(row.session))
         throw Error("Binding mismatch");
       return row.session;
@@ -215,7 +229,14 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
       objects && memoryDir
         ? createMemory(db, objects, session, workspace, prepareSources)
         : undefined;
+    function current() {
+      if (!guard) return true;
+      if (!objects || !activeGuard(guard, db)) return false;
+      checkKeyRing(db, objects.identifiers, false);
+      return true;
+    }
     function authorized() {
+      if (!current()) return false;
       if (memoryDir && !memoryDir.current()) return false;
       if (browser && !browser.current()) return false;
       return !!db
@@ -249,6 +270,12 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         return { kind: "new", id, state: "pending" } as const;
       });
     }
+    function write<T>(fn: () => T) {
+      return transaction(db, () => {
+        if (!current()) throw Error("inactive generation");
+        return fn();
+      });
+    }
     const store = {
       memory,
       db,
@@ -257,11 +284,9 @@ function connect(config: Config, initialize?: boolean, memoryInit?: boolean) {
         verifyOriginal(join(dir, `${session}.sqlite`), session, row),
       browser:
         browser && config.keys ? { ...browser, vault: browserVault(dir, config.keys) } : undefined,
-      approvals: objects
-        ? ledger(db, (fn) => transaction(db, fn), session, objects, browser, memory)
-        : undefined,
+      approvals: objects ? ledger(db, write, session, objects, browser, memory) : undefined,
       authorized,
-      write: <T>(fn: () => T) => transaction(db, fn),
+      write,
     };
     function read(id?: string) {
       const evidence = prepareViews(store, id ?? null, true);

@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { initializeDelivery, openDelivery } from "./delivery.js";
 import { serve } from "@hono/node-server";
 import { execute } from "../../../packages/runtime/src/session.js";
 import { startWorker } from "../../../packages/worker/src/pump.js";
@@ -21,6 +22,8 @@ function main() {
     !isAbsolute(dir) ||
     ![
       "private",
+      "delivery-init",
+      "delivery",
       "readonly",
       "memory-init",
       "collaboration-init",
@@ -36,7 +39,7 @@ function main() {
   const keys = mode !== "readonly" ? JSON.parse(process.env.EVERDOT_KEYS ?? "") : undefined;
   if (mode !== "readonly" && !keys) throw Error("missing keys");
   if (mode === "reconcile") {
-    reconcileExisting(dir, keys);
+    reconcileExisting(dir, keys, process.env.EVERDOT_HOST, process.env.EVERDOT_PIN);
     return;
   }
   if (mode === "browser-reconcile" || mode === "browser-init") {
@@ -68,6 +71,55 @@ function main() {
     port > 65535
   )
     throw Error("invalid configuration");
+  if (mode === "delivery-init" || mode === "delivery") {
+    if (
+      process.platform !== "linux" ||
+      process.arch !== "x64" ||
+      process.versions.node.split(".")[0] !== "24"
+    )
+      throw Error("unsupported profile");
+    const config = {
+      dir,
+      token,
+      principal: "test_user",
+      dot: "test_dot",
+      chat: "private",
+      keys,
+      host: process.env.EVERDOT_HOST,
+    };
+    if (mode === "delivery-init") {
+      console.log(initializeDelivery(config));
+      return;
+    }
+    const collector = process.env.EVERDOT_OTLP_PORT;
+    const profile = openDelivery(config, process.env.EVERDOT_PIN ?? "", () => pump.wake(), {
+      collector: collector ? Number(collector) : undefined,
+      exportAudit: process.env.EVERDOT_EXPORT === "1",
+    });
+    const pump = startWorker(profile.control, async (store, worker, job, options) => {
+      const start = performance.now();
+      let ok = false;
+      try {
+        const result = await execute(store, worker, job, options);
+        ok = result === true;
+        return result;
+      } finally {
+        try {
+          profile.collector?.record(
+            job.goal?.id ?? job.id,
+            job.run,
+            "run",
+            ok,
+            performance.now() - start,
+          );
+        } catch {
+          // A failure even before enqueueing must not change the worker result.
+          profile.collector?.close();
+        }
+      }
+    });
+    return listen(profile.fetch, port, () => pump.stop(), profile.close);
+  }
   if (mode === "collaboration" || mode === "collaboration-init") {
     const { control, app } = teamApi({ dir, token, keys }, mode === "collaboration-init", () =>
       pump.wake(),

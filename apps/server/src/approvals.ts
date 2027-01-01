@@ -170,7 +170,8 @@ export function routes(app: Hono, s: Control, config: Config, wake: () => void) 
       const view = card && book.readCard(card, access.actor, run, access.content);
       const verified = view?.verified;
       const history = db
-        .prepare("SELECT seq,run,actor,kind,at FROM audit WHERE event=? ORDER BY seq")
+        .prepare(`SELECT seq,run,actor,CASE WHEN kind GLOB 'migration:*' THEN 'migration' ELSE kind END AS kind,
+          at FROM audit WHERE event=? ORDER BY seq`)
         .all(event);
       const generations = new Map<string, number[]>();
       for (const row of history) {

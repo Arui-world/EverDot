@@ -1,4 +1,5 @@
 import type { Claim, Store } from "../../worker/src/inbox.js";
+import { singleCall, toolName, type Intent } from "../../core/src/approval.js";
 import { existsSync, lstatSync, closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -163,6 +164,45 @@ export function validateMarker(
 // SqliteStorage.open always runs migrations, even on an existing session.
 // Never create a file or run a writable Harness to serve a read or delivery.
 export function verifyOriginal(base: string, session: string, row: Record<string, unknown>) {
+  inspectOriginal(base, session, row, false);
+}
+
+// Offline only. The host has closed all writers and ruled out WALs and journals.
+export async function verifySealedStep(
+  base: string,
+  session: string,
+  row: Record<string, unknown>,
+  pending?: Intent & { text: string },
+) {
+  const path = stepPath(base, String(row.event));
+  // Read-only evidence checks may leave an empty WAL and its shared index.
+  const wal = `${path}-wal`,
+    shm = `${path}-shm`;
+  if (existsSync(`${path}-journal`) || existsSync(wal) !== existsSync(shm))
+    throw Error("unsealed step");
+  if (existsSync(wal)) {
+    identity(wal);
+    identity(shm);
+    if (lstatSync(wal).size !== 0) throw Error("uncheckpointed step");
+  }
+  const db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true });
+  try {
+    await checkSchema(db, false);
+    if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok")
+      throw Error("invalid step");
+  } finally {
+    db.close();
+  }
+  inspectOriginal(base, session, row, true, pending);
+}
+
+function inspectOriginal(
+  base: string,
+  session: string,
+  row: Record<string, unknown>,
+  sealed: boolean,
+  pending?: Intent & { text: string },
+) {
   const event = String(row.event),
     path = stepPath(base, event);
   const m = row as Mapping;
@@ -171,7 +211,9 @@ export function verifyOriginal(base: string, session: string, row: Record<string
   validateMarker(m, session, event, String(row.goal), Number(row.ordinal));
   for (const suffix of ["-wal", "-shm", "-journal"])
     if (existsSync(path + suffix)) identity(path + suffix);
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = new DatabaseSync(sealed ? `${pathToFileURL(path).href}?immutable=1` : path, {
+    readOnly: true,
+  });
   try {
     if (db.location() !== path || identity(path) !== m.fileId) throw Error("wrong session");
     db.exec("BEGIN");
@@ -204,7 +246,7 @@ export function verifyOriginal(base: string, session: string, row: Record<string
       sub.id !== row.submission ||
       sub.request_id !== event ||
       sub.conversation_id !== m.root ||
-      sub.status !== "done"
+      sub.status !== (pending ? "placed" : "done")
     )
       throw Error("wrong submission");
     const saved = JSON.parse(String(sub.record));
@@ -213,8 +255,8 @@ export function verifyOriginal(base: string, session: string, row: Record<string
       saved.conversationId !== m.root ||
       saved.requestId !== event ||
       saved.type !== "input" ||
-      saved.status !== "done" ||
-      saved.answer !== row.answer
+      saved.status !== sub.status ||
+      (pending ? saved.answer !== undefined || row.answer !== null : saved.answer !== row.answer)
     )
       throw Error("lost answer");
     const root = m.root;
@@ -226,6 +268,50 @@ export function verifyOriginal(base: string, session: string, row: Record<string
       return record;
     }
     const input = entry(saved.entry).model[0];
+    if (pending) {
+      const tasks = db
+        .prepare("SELECT id,conversation_id,status,record FROM tasks WHERE kind='pi.tool'")
+        .all();
+      const t = tasks[0];
+      if (
+        input.role !== "user" ||
+        input.content !== row.input ||
+        pending.submission !== sub.id ||
+        pending.event !== event ||
+        tasks.length !== 1 ||
+        !t ||
+        t.id !== pending.task ||
+        t.status !== "sleeping" ||
+        t.conversation_id !== root
+      )
+        throw Error("wrong pending task");
+      const task = JSON.parse(String(t.record));
+      const signal = task.state?.signals;
+      const answer = entry(pending.assistant);
+      const msg = answer.model[0];
+      const call = msg.content?.[0];
+      if (
+        task.id !== t.id ||
+        task.conversationId !== root ||
+        task.kind !== "pi.tool" ||
+        task.abortRequested ||
+        task.state?.status !== "sleeping" ||
+        signal?.length !== 1 ||
+        signal[0].signal !== "everdot.decision" ||
+        signal[0].key !== pending.id ||
+        task.input?.kind !== "model" ||
+        task.input.unoffered ||
+        task.input.assistant !== pending.assistant ||
+        task.input.callId !== pending.call ||
+        answer.byTaskId !== task.owner ||
+        msg.role !== "assistant" ||
+        msg.stopReason !== "toolUse" ||
+        call?.type !== "toolCall" ||
+        singleCall(msg.content, pending.call, { text: pending.text }, toolName) !== pending.text
+      )
+        throw Error("wrong pending binding");
+      return;
+    }
     const answer = entry(saved.answer);
     const message = answer.model[0];
     const content = message.content;
