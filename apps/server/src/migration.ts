@@ -68,9 +68,9 @@ function syncFiles(dir: string) {
 
 // Validate the closed set of files, not just the copied SQLite header.
 // No fallback to an SDK open, initializer, migration or live ledger mutation.
-async function inspect(config: Config, loc: Location, allowExpiry = false) {
+async function inspect(config: Config, loc: Location, checkExpiry: (deadline: number) => number) {
   const { dir, session } = loc;
-  requireState(config.keys && identity(dir) === loc.files);
+  requireState(config.keys && identity(dir, session) === loc.files);
   const objects = vault(dir, config.keys);
   const names = new Set(readdirSync(dir));
   requireState(names.delete("control.db") && names.delete("delivery-host.db"));
@@ -168,7 +168,7 @@ async function inspect(config: Config, loc: Location, allowExpiry = false) {
               row.eventState === "pending",
           );
           expiry = Math.min(expiry, card.expires, Number(row.deadline));
-          requireState(allowExpiry || Date.now() < expiry);
+          checkExpiry(expiry);
           pending = { ...card, text };
         }
       }
@@ -259,7 +259,7 @@ export async function migrateDelivery(
       requireState(loc.dir === dir || loc.dir === to);
       const gate = lock(join(loc.dir, "delivery-host.db"));
       requireState(
-        loc.files === identity(loc.dir) &&
+        loc.files === identity(loc.dir, loc.session) &&
           (version(gate) === (row.phase === "active" ? loc.generation : 0) ||
             (row.phase === "sealing" && version(gate) === loc.generation)),
       );
@@ -292,9 +292,20 @@ export async function migrateDelivery(
       row &&
         row.active.dir === dir &&
         pin(log.owner, row.active) === expected &&
-        identity(dir) === row.active.files,
+        identity(dir, row.active.session) === row.active.files,
     );
     const active = row.active;
+    // Keep the same phase and active instance. Persist the exact observation
+    // before reporting expiry, including a rejection at the final cutover.
+    const checkExpiry = (deadline: number) => {
+      const at = Date.now();
+      requireState(Number.isSafeInteger(at) && !Number.isNaN(deadline));
+      if (action !== "abort" && at >= deadline) {
+        log.publish(row, at);
+        throw Error("expired approval");
+      }
+      return at;
+    };
     const lease = lock(join(dir, "delivery-host.db"));
     const sessionLock = join(dir, `${active.session}.lock.db`);
     requireState(version(lock(sessionLock)) === 1);
@@ -309,7 +320,7 @@ export async function migrateDelivery(
       requireState(!readdirSync(backup).length);
       requireState(!log.used(operation));
       const before = fingerprint(dir);
-      const { observed, keyVersions, schema } = await inspect(config, active);
+      const { observed, keyVersions, schema } = await inspect(config, active, checkExpiry);
       requireState(before === fingerprint(dir));
       // Publish maintenance before touching any lease or backup. An interrupted
       // backup is never a selectable snapshot, even if all files happen to exist.
@@ -384,7 +395,7 @@ export async function migrateDelivery(
       matches(backup, copy.backup.files);
     };
     checkBackup();
-    const { mappings, expiry } = await inspect(config, active, action === "abort");
+    const { mappings, expiry } = await inspect(config, active, checkExpiry);
     if (action === "prepare") {
       requireState(row.phase === "sealed" && fingerprint(to) === copy.reservation);
       const list = copy.backup.files;
@@ -396,7 +407,12 @@ export async function migrateDelivery(
       }
       matches(to, list);
       requireState(root(to) === copy.root);
-      const next = { ...active, dir: to, files: identity(to), generation: log.seq + 1 };
+      const next = {
+        ...active,
+        dir: to,
+        files: identity(to, active.session),
+        generation: log.seq + 1,
+      };
       const candidate = lock(join(to, "delivery-host.db"));
       candidate.exec(`PRAGMA user_version=${next.generation};COMMIT`);
       const db = new DatabaseSync(`${pathToFileURL(join(to, "control.db")).href}?mode=rw`);
@@ -443,7 +459,7 @@ export async function migrateDelivery(
       checkpoint?.("committed");
       syncFiles(to);
       const targetDigest = fingerprint(to);
-      await inspect(config, next);
+      await inspect(config, next, checkExpiry);
       requireState(fingerprint(dir) === copy.sourceDigest && fingerprint(to) === targetDigest);
       checkBackup();
       log.publish({
@@ -461,19 +477,20 @@ export async function migrateDelivery(
       const next = copy.next;
       requireState(next && copy.targetDigest === fingerprint(to));
       requireState(version(lock(join(to, "delivery-host.db"))) === next.generation);
-      if (readdirSync(to).includes(`${active.session}.lock.db`))
-        lock(join(to, `${active.session}.lock.db`));
-      await inspect(config, next, action === "abort");
+      requireState(version(lock(join(to, `${active.session}.lock.db`))) === 1);
+      await inspect(config, next, checkExpiry);
       requireState(fingerprint(to) === copy.targetDigest);
     } else requireState(action === "abort" && fingerprint(to) === copy.reservation);
-    requireState(fingerprint(dir) === copy.sourceDigest && identity(dir) === active.files);
+    requireState(
+      fingerprint(dir) === copy.sourceDigest && identity(dir, active.session) === active.files,
+    );
     checkBackup();
     const chosen = action === "abort" ? active : copy.next;
     requireState(chosen);
     if (action === "abort") lease.exec(`PRAGMA user_version=${active.generation};COMMIT`);
     checkpoint?.("switching");
-    requireState(action === "abort" || Date.now() < expiry);
-    log.publish({ phase: "active", active: chosen, operation, move });
+    const at = checkExpiry(expiry);
+    log.publish({ phase: "active", active: chosen, operation, move }, at);
     checkpoint?.("activated");
     return { phase: "active", pin: pin(log.owner, chosen) };
   } finally {

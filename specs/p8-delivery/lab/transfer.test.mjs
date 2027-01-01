@@ -62,7 +62,7 @@ async function setup(t) {
   } finally {
     original.close();
   }
-  const transfer = async (action, point, fail = false) => {
+  const transfer = async (action, point, fail = false, now, late = false) => {
     const child = fork(new URL("./transfer.mjs", import.meta.url), [], {
       execArgv: [],
       silent: true,
@@ -70,7 +70,7 @@ async function setup(t) {
     const exit = once(child, "exit");
     try {
       const message = once(child, "message", { signal: AbortSignal.timeout(10000) });
-      child.send({ config, pin, action, to, id, point });
+      child.send({ config, pin, action, to, id, point, now, late });
       const [reply] = await Promise.race([message, exit]);
       if (point) {
         assert.deepEqual(reply, { stage: point, id });
@@ -476,3 +476,22 @@ test("T02 CLI confirms each step, verifies backup and resolves lost response", a
     next.close();
   }
 });
+for (const stage of ["seal", "prepare", "activate", "switching"]) {
+  test(`V01 CR02 expiry at ${stage} survives process restart and clock rollback`, async (t) => {
+    const { config, card, to, transfer, denied } = await setup(t);
+    if (stage !== "seal") await transfer("seal");
+    if (stage === "activate" || stage === "switching") await transfer("prepare");
+    const valid = Date.now() + 1000;
+    assert.ok(valid < card.expires);
+    const action = stage === "switching" ? "activate" : stage;
+    await transfer(action, undefined, true, card.expires, stage === "switching");
+    for (let n = 0; n < 2; n++) {
+      await transfer(action, undefined, true, valid);
+      denied(config.dir);
+      if (stage !== "seal") denied(to);
+      assert.equal(effects(config.dir) + effects(to), 0);
+    }
+    if (stage !== "seal")
+      assert.equal((await transfer("abort", undefined, false, card.expires + 1)).phase, "active");
+  });
+}

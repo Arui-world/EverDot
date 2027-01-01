@@ -1,4 +1,5 @@
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { belongsTo } from "./inbox.js";
 import type { Claim, Consumer, Store } from "./inbox.js";
@@ -10,8 +11,14 @@ function isolate(db: DatabaseSync, session: string) {
   const file = db.location();
   if (!file || !/^[-a-f0-9]{36}$/.test(session)) throw Error("invalid claim");
   const base = join(dirname(file), session);
-  const lock = new DatabaseSync(`${base}.lock.db`);
+  // Managed delivery instances provision the lock once. Other profiles
+  // retain their existing lazy initialization.
+  const managed = db.prepare("PRAGMA application_id").get()?.application_id !== 0;
+  const path = `${base}.lock.db`;
+  const lock = new DatabaseSync(managed ? `${pathToFileURL(path).href}?mode=rw` : path);
   try {
+    if (managed && lock.prepare("PRAGMA user_version").get()?.user_version !== 1)
+      throw Error("invalid session lock");
     lock.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
   } catch (e) {
     lock.close();

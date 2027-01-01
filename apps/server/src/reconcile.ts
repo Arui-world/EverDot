@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { lstatSync, readdirSync } from "node:fs";
-import { acquire, marker } from "./generation.js";
+import { acquireReconciliation, marker } from "./generation.js";
 import { type Keys, vault } from "../../../packages/evidence/src/vault.js";
 import { ledger } from "../../../packages/worker/src/ledger.js";
 import { checkKeyRing, transaction } from "./control.js";
@@ -11,14 +11,14 @@ import { checkKeyRing, transaction } from "./control.js";
 // API, migrations, Session storage, or job consumer is available in this mode.
 export function reconcileExisting(dir: string, keys: Keys, host?: string, pin?: string) {
   const guarded = readdirSync(dir).includes("delivery-host.db") || !!host || !!pin;
-  const lease = guarded ? acquire(host ?? "", dir, pin ?? "") : undefined;
+  const lease = guarded ? acquireReconciliation(host ?? "", dir, pin ?? "") : undefined;
   try {
     return reconcile(dir, keys, lease);
   } finally {
     lease?.close();
   }
 }
-function reconcile(dir: string, keys: Keys, lease?: ReturnType<typeof acquire>) {
+function reconcile(dir: string, keys: Keys, lease?: ReturnType<typeof acquireReconciliation>) {
   const objects = vault(dir, keys);
   const path = join(dir, "control.db");
   const stat = lstatSync(path);

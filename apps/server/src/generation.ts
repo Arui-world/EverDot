@@ -21,8 +21,21 @@ export function file(path: string) {
   requireState(s.isFile() && s.nlink === 1n && s.ino);
   return [s.dev, s.ino, s.birthtimeNs].join("/");
 }
-export function identity(dir: string) {
-  return [root(dir), file(join(dir, "control.db")), file(join(dir, "delivery-host.db"))].join(":");
+export function identity(dir: string, session: string) {
+  const path = join(dir, `${session}.lock.db`);
+  const original = file(path);
+  const lock = new DatabaseSync(path, { readOnly: true });
+  try {
+    requireState(version(lock) === 1 && file(path) === original);
+  } finally {
+    lock.close();
+  }
+  return [
+    root(dir),
+    file(join(dir, "control.db")),
+    file(join(dir, "delivery-host.db")),
+    original,
+  ].join(":");
 }
 export function syncDirectory(path: string) {
   const fd = openSync(path, "r");
@@ -169,10 +182,12 @@ export function journal(host: string, init = false) {
       check,
       used: (id: string) => operations.has(id),
       close: () => db.close(),
-      publish(entry: Pick<RecordEntry, "phase" | "active" | "copy" | "move" | "operation">) {
+      publish(
+        entry: Pick<RecordEntry, "phase" | "active" | "copy" | "move" | "operation">,
+        at = Date.now(),
+      ) {
         check();
-        const at = Date.now();
-        requireState(at >= (last?.at ?? 0));
+        requireState(Number.isSafeInteger(at) && at >= (last?.at ?? 0));
         const value = { ...entry, at, seq: seq + 1, previous, anchor: owner };
         writeFileSync(rec(seq + 1), JSON.stringify(value), {
           flag: "wx",
@@ -191,19 +206,25 @@ export function journal(host: string, init = false) {
   }
 }
 
-export function validate(db: DatabaseSync, loc: Location) {
+function validateStorage(db: DatabaseSync, loc: Location) {
   const r = db
     .prepare(
-      "SELECT session,authority,observed FROM binding b,installation i WHERE b.id=1 AND b.enabled=1 AND i.id=1 AND i.mode=?",
+      "SELECT session,authority,observed,enabled FROM binding b,installation i WHERE b.id=1 AND i.id=1 AND i.mode=?",
     )
     .get(policy);
   requireState(
     version(db) === 7 &&
       marker(db) === loc.generation &&
       r?.session === loc.session &&
-      r.authority === loc.authority &&
+      Number(r.authority) >= loc.authority &&
       Number(r.observed) <= Date.now(),
   );
+  return r;
+}
+
+export function validate(db: DatabaseSync, loc: Location) {
+  const r = validateStorage(db, loc);
+  requireState(r.enabled === 1 && r.authority === loc.authority);
 }
 
 const live = new WeakSet<(db: DatabaseSync) => boolean>();
@@ -212,14 +233,25 @@ export function activeGuard(guard: ((db: DatabaseSync) => boolean) | undefined, 
 }
 
 export function acquire(host: string, dir: string, expected: string) {
+  return hold(host, dir, expected, "business");
+}
+
+// A system reconciliation lease cannot authorize a Control or a worker.
+export function acquireReconciliation(host: string, dir: string, expected: string) {
+  return hold(host, dir, expected, "reconcile");
+}
+
+function hold(host: string, dir: string, expected: string, purpose: "business" | "reconcile") {
   separate(host, dir);
   const log = journal(host);
   try {
     const state = log.last;
     requireState(state?.phase === "active");
-    const loc = state.active;
+    const { active: loc, at } = state;
     requireState(
-      loc.dir === dir && expected === pin(log.owner, loc) && loc.files === identity(dir),
+      loc.dir === dir &&
+        expected === pin(log.owner, loc) &&
+        loc.files === identity(dir, loc.session),
     );
     const lease = locked(join(dir, "delivery-host.db"));
     try {
@@ -227,12 +259,14 @@ export function acquire(host: string, dir: string, expected: string) {
       function guard(db: DatabaseSync) {
         log.check();
         requireState(
-          lease.isTransaction &&
-            loc.files === identity(dir) &&
+          at <= Date.now() &&
+            lease.isTransaction &&
+            loc.files === identity(dir, loc.session) &&
             version(lease) === loc.generation &&
             db.location() === join(dir, "control.db"),
         );
-        validate(db, loc);
+        if (purpose === "business") validate(db, loc);
+        else validateStorage(db, loc);
         return true;
       }
       const current = (db: DatabaseSync) => {
@@ -242,7 +276,7 @@ export function acquire(host: string, dir: string, expected: string) {
           return false;
         }
       };
-      live.add(current);
+      if (purpose === "business") live.add(current);
       return {
         current,
         close() {

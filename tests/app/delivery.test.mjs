@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { copyFileSync, existsSync, readFileSync, renameSync } from "node:fs";
+import { acquireWriter, isolatedCheck } from "../../dist/packages/worker/src/writer.js";
 import { join } from "node:path";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -9,6 +11,7 @@ import { fixture } from "./fixture.mjs";
 import { keys } from "./private.mjs";
 import { initializeDelivery, openDelivery } from "../../dist/apps/server/src/delivery.js";
 import { migrateDelivery } from "../../dist/apps/server/src/migration.js";
+import { acquireReconciliation } from "../../dist/apps/server/src/generation.js";
 import { reconcileExisting } from "../../dist/apps/server/src/reconcile.js";
 import { openControl } from "../../dist/apps/server/src/control.js";
 import { prepareExport } from "../../dist/apps/server/src/export.js";
@@ -278,3 +281,108 @@ test("AC01.2 P8 offline migration binds startup and reconciliation to the origin
     again.close();
   }
 });
+
+test("AC01.2 P8 CR01 revoked owner can only reconcile an already claimed effect", (t) => {
+  const { config, pin, open } = setup(t);
+  const profile = open(),
+    s = profile.control;
+  const event = s.accept({ key: "receipt", text: "synthetic" }).id;
+  const worker = consumer(s),
+    job = worker.claim(),
+    writer = acquireWriter(s, worker, job);
+  const source = { event, submission: 8, task: 12, assistant: 10, call: "1", text: "receipt" };
+  const card = (() => {
+    try {
+      s.db.prepare("UPDATE event SET submission=8 WHERE id=?").run(event);
+      const card = s.approvals.propose(job, source, writer.check);
+      s.write(() =>
+        s.approvals.decision(card.id, {
+          action: "approve",
+          key: "approve",
+          revision: card.revision,
+          digest: card.digest,
+        }),
+      );
+      assert.throws(
+        () =>
+          s.approvals.invoke(job, source, writer.check, (phase) => {
+            if (phase === "effect") throw Error("lost acknowledgement");
+          }),
+        /lost acknowledgement/,
+      );
+      assert.equal(s.approvals.byId(card.id).status, "inflight");
+      return card;
+    } finally {
+      writer.release();
+      profile.close();
+    }
+  })();
+  const file = join(config.dir, "control.db"),
+    artifact = join(config.dir, `artifact-${card.target}.enc`);
+  const before = readFileSync(artifact);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("UPDATE binding SET enabled=0");
+    assert.throws(() => open());
+    assert.throws(() => reconcileExisting(config.dir, config.keys, config.host, "0".repeat(64)));
+    assert.throws(() => reconcileExisting(config.dir, keys(), config.host, pin));
+    const lease = acquireReconciliation(config.host, config.dir, pin);
+    try {
+      assert.equal(lease.current(db), true);
+      assert.throws(
+        () => openControl({ ...config, guard: lease.current }),
+        /incompatible delivery instance/,
+      );
+    } finally {
+      lease.close();
+    }
+    for (let n = 0; n < 2; n++) {
+      reconcileExisting(config.dir, config.keys, config.host, pin);
+      assert.throws(() => open());
+      const row = db
+        .prepare("SELECT status,effectKey FROM effect JOIN intent USING(id) WHERE id=?")
+        .get(card.id);
+      assert.equal(row.effectKey, card.effectKey);
+      assert.equal(row.status, "confirmed");
+      assert.deepEqual(readFileSync(artifact), before);
+      for (const kind of ["claimed", "query_private_object"])
+        assert.equal(db.prepare("SELECT count(*) n FROM audit WHERE kind=?").get(kind).n, 1);
+      for (const table of ["outbox", "visible", "delivery"])
+        assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get().n, 0);
+    }
+  } finally {
+    db.close();
+  }
+});
+for (const fault of ["missing", "replacement", "version"]) {
+  test(`AC01.1 P8 CR03 rejects ${fault} Session lock before readiness or recovery`, async (t) => {
+    const { config, open, pin } = setup(t);
+    const p = open(),
+      s = p.control;
+    const path = join(config.dir, `${s.session}.lock.db`);
+    try {
+      assert.equal((await call(p, "/ready")).status, 204);
+      if (fault === "version") {
+        const lock = new DatabaseSync(path);
+        try {
+          lock.exec("PRAGMA user_version=2");
+        } finally {
+          lock.close();
+        }
+      } else {
+        renameSync(path, `${path}.old`);
+        if (fault === "replacement") copyFileSync(`${path}.old`, path);
+      }
+      assert.equal((await call(p, "/ready")).status, 503);
+      if (fault === "missing") assert.throws(() => isolatedCheck(s.db, s.session, () => {}));
+      assert.equal(s.accept({ key: "late", text: "no" }), null);
+    } finally {
+      p.close();
+    }
+    for (let n = 0; n < 2; n++) {
+      assert.throws(() => open());
+      assert.throws(() => reconcileExisting(config.dir, config.keys, config.host, pin));
+      assert.equal(existsSync(path), fault !== "missing");
+    }
+  });
+}

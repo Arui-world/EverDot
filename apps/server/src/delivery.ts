@@ -45,7 +45,7 @@ export function initializeDelivery(config: Config) {
         syncDirectory(config.dir);
         const active = {
           dir: config.dir,
-          files: identity(config.dir),
+          files: identity(config.dir, c.session),
           session: c.session,
           authority: 1,
           generation: 1,
