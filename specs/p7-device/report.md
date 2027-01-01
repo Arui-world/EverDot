@@ -90,6 +90,25 @@ Linux x86_64、Node v24.22.3，命令在仓库根运行。对比 026567d 至本�
 - 按[手册](../../docs/p7-local.md)设置 Playwright 和 Electron 后运行 `node --test specs/p7-device/lab/web.mjs`，通过。CR03 创建与查证顺序为 POST、GET、POST、GET，两次 POST 参数完全一致。再次提交及刷新后只有一个 Goal，未产生第三次创建，Electron 接续原交付。沿用 V03 的无头系统总线和字体缓存警告。
 - `node --test specs/p7-device/lab/v02.test.mjs` 13/13。`node specs/p7-device/lab/crash.mjs` 五处各 10/10，合成强杀 50/50。`node evals/runners/p7.mjs` 4/4，按题序 386、183、172、630 ms，P95 为 630 ms。目标漂移时写入与交付均 0，其余各写入和交付一次。模型调用及费用为 0。
 
+## Windows-MCP 隔离增量
+
+以 `c7b0f74` 为基线，用户确认继续在 P7 开发平台无关接入。仅限受信宿主提供的隔离 stdio 和合成数据。主服务不注册设备工具，不提供真实进程启动入口。执行与回退见[本地手册](../../docs/p7-local.md#windows-mcp-隔离适配)。
+
+### 接口依据与限制
+
+对照 CursorTouch/Windows-MCP [项目版本 0.9.1](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/pyproject.toml)、[输入接口](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/tools/input.py#L320-L402)与[观察及截图接口](https://github.com/CursorTouch/Windows-MCP/blob/ac46422f5803fe13d9f20a05f17b20b6f80f4c86/src/windows_mcp/tools/snapshot.py#L123-L267)。仅静态核对。模拟进程使用简化的参数定义和合成版本声明，真实 serverInfo、完整工具清单、版本与参数摘要仍须在指定环境实测并独立保管。
+
+- [客户端](../../packages/computer/src/windows-mcp.ts)完成 initialize、initialized、tools/list 和单次 tools/call。仅映射 Snapshot、Type、Screenshot，拒绝额外工具、清单漂移、重复名称、分帧超限、错误响应编号与非预期消息。断连、超时和不明效果不自动补发。
+- [节点](../../packages/computer/src/device-guard.ts)仍在原键登记和单次核销后同步发起调用，等待在途应答期间保留互斥。核销前和发送前核对同一目标及参数。只有可信应用记录与原许可一致时才签发回执。截图另核对编码摘要、实际区域和原始像素。取消后迟到的效果仅对账。
+- 上游 Type 可把标签转换为坐标，截图的窗口和区域不能同时指定。标签来源、实际控件锁定、窗口内观察最小范围、采集前边界及人工接管仍需真机证明。未新增通用点击授权、坐标回退、任意脚本或全桌面采集。真实适配器缺少可靠目标隔离时不得开放。
+
+### 自检记录
+
+Linux x86_64、Node v24.22.3，从干净分支检出后叠加本轮代码与测试，按锁离线安装。工程检查通过，工程测试 36/36。依赖、格式、Lint、类型和构建通过。全套应用回归 37 个文件、412 项通过。
+
+- [设备回归](../../tests/app/device.test.mjs) 46/46，含新增的 Windows-MCP 21 项。配合[独立模拟进程](../../tests/app/windows-mcp-peer.mjs)，通过 stdio 协商和调用，另经 IPC 让受控应用夹具写入独立 SQLite 记录。读、写、截图正例各调用和交付 1 次，并发及重连不重复。错误目标、越界、接管、伪造校验对象均无新增调用。超时、落盘后退出、错误响应、证据缺失或不一致均无成功交付。另验取消后只结算已有事实。测试夹具与应用记录均为合成证据。
+- V02 双进程 13/13，与设备回归合计 59/59。Linux 原故障矩阵五处各 10/10，合计 50/50。脚本化评测 4/4，批准、离线、漂移、恢复依次为 87、62、47、67 ms，P95 为 87 ms，模型调用与费用均为 0。该矩阵和评测沿用原合成执行器，不能计为 Windows-MCP 真机次数。
+
 ## 验收与交接
 
-规格基线为 af39f3d，SR01–03 已独立定向复核关闭。业务初审结论为 REQUEST_CHANGES，本轮修复沿用 [Draft PR #10](https://github.com/Arui-world/EverDot/pull/10)。CR01–03 待独立定向复审，CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。
+规格基线为 af39f3d，SR01–03 已独立定向复核关闭。[Draft PR #10](https://github.com/Arui-world/EverDot/pull/10) 业务初审结论为 REQUEST_CHANGES。CR01–03 待独立定向复审，Windows-MCP 增量另待独立 AICR。CI 以最终提交的 GitHub 检查为准。真实设备能力保持关闭。Windows 11 真机故障矩阵 0/50，仍需指定隔离测试机与受控应用、macOS/KimiCU 契约样本及允许安装 PWA 的环境。正式设备连接、工具网关、三端联调与阶段验收未完成。

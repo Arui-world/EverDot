@@ -1,3 +1,4 @@
+import type { WindowsSubmission } from "./windows-mcp.js";
 import { sign, type KeyObject } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { deviceMessage, type DevicePermit } from "../../core/src/device.js";
@@ -16,6 +17,10 @@ type Channel = {
   matches(p: DevicePermit): boolean;
   redeem(p: DevicePermit, signature: string): Promise<boolean>;
 };
+const localGuards = new WeakSet<object>();
+export function isDeviceGuard(value: object) {
+  return localGuards.has(value);
+}
 export function deviceGuard(
   db: DatabaseSync,
   binding: NodeBinding,
@@ -54,7 +59,11 @@ export function deviceGuard(
         .get(operation)?.signature ?? null
     );
   }
-  async function use(input: DevicePermit, apply: (p: DevicePermit) => string) {
+  async function use(
+    input: DevicePermit,
+    apply: (p: DevicePermit) => string | WindowsSubmission,
+    ready?: (p: DevicePermit) => boolean,
+  ) {
     const p = structuredClone(input);
     Object.freeze(p.task);
     Object.freeze(p);
@@ -122,10 +131,14 @@ export function deviceGuard(
         .prepare(`UPDATE node_action SET state='started' WHERE operation=? AND state='pending'
  AND EXISTS(SELECT 1 FROM node_guard WHERE lease=? AND stopped=0)`)
         .run(p.operation, p.lease).changes ||
-      !valid()
+      !valid() ||
+      (ready && (!ready(p) || !valid()))
     )
       return false;
-    const result = apply(p);
+    const submission = apply(p);
+    // A transport may await only the acknowledgement of the call just
+    // submitted. A callback returning an async function or Promise is invalid.
+    const result = typeof submission === "string" ? submission : await submission.completion;
     if (typeof result !== "string" || !/^[0-9a-f]{64}$/.test(result)) throw Error("unknown effect");
     const signed = sign(null, Buffer.from(deviceMessage("receipt", p, result)), key).toString(
       "base64",
@@ -135,5 +148,7 @@ export function deviceGuard(
     ).run(signed, p.operation);
     return true;
   }
-  return { takeover, receipt, use };
+  const guard = Object.freeze({ takeover, receipt, use });
+  localGuards.add(guard);
+  return guard;
 }
