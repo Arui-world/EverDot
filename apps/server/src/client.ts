@@ -105,8 +105,23 @@ export function client() {
     el("error").textContent = message;
     el("error").hidden = !message;
   }
+  // Track the owner from request start, independently of the list selection.
+  let proof: { goal: string } | undefined;
+  function clearProof() {
+    proof = undefined;
+    modal("proof").close();
+    el("proofText").replaceChildren();
+  }
+  function beginProof(goal: string) {
+    const request = { goal };
+    proof = request;
+    return () => proof === request;
+  }
   function disconnect() {
     clearNotes();
+    input("search").value = input("draft").value = "";
+    filter = "all";
+    for (const b of categories) b.querySelector("span")?.replaceChildren();
     epoch++;
     token = "";
     browser = false;
@@ -119,11 +134,11 @@ export function client() {
     el("board").hidden = true;
     el("details").replaceChildren();
     el("list").replaceChildren();
-    el("proofText").replaceChildren();
+    creationKey = crypto.randomUUID();
     el("presence").textContent = "未连接";
     el("mode").textContent = "本机工作台";
     modal("editor").close();
-    modal("proof").close();
+    clearProof();
     (el("create") as HTMLFormElement).reset();
     error();
   }
@@ -475,7 +490,9 @@ export function client() {
       );
     if (!browser && step?.evidence)
       button(box, "查看私有成果", async () => {
+        const current = beginProof(g.id);
         const e = await api(`/evidence/${step.evidence}`);
+        if (!current()) return;
         el("proofText").textContent = e.text;
         modal("proof").showModal();
       });
@@ -502,7 +519,9 @@ export function client() {
             item,
             "本期记忆使用记录",
             async () => {
+              const current = beginProof(g.id);
               const data = await api(`/memory/uses/${s.event}`);
+              if (!current()) return;
               el("proofText").textContent = JSON.stringify(data, null, 2);
               modal("proof").showModal();
             },
@@ -515,13 +534,15 @@ export function client() {
             item,
             o.type === "capture" ? "核对标题截图" : "查看活动说明",
             async () => {
+              const current = beginProof(g.id);
               const object = await api(`/goals/${g.id}/objects/${o.key}`);
+              if (!current()) return;
               if (object.digest !== o.digest || object.type !== o.type) throw Error("原件不匹配");
               const bytes = Uint8Array.from(atob(object.content), (x) => x.charCodeAt(0));
               const box = el("proofText");
               if (o.type === "capture") {
                 const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-                if (view !== epoch) {
+                if (!current()) {
                   bitmap.close();
                   return;
                 }
@@ -561,6 +582,21 @@ export function client() {
       ? `${names[name]}　${b.used} / ${b.limit}　预留 ${b.reserved} · 剩余 ${b.remaining}`
       : "";
   }
+  const categories = document.querySelectorAll<HTMLButtonElement>("[data-filter]");
+  function matches(g: Goal, category?: string) {
+    switch (category) {
+      case "pending":
+        return !!pending(g);
+      case "active":
+        return !closed(g);
+      case "closed":
+        return closed(g);
+      case "delivered":
+        return !g.restricted && g.delivery === "delivered";
+      default:
+        return true;
+    }
+  }
   async function refresh(force = false) {
     if (!token || busy) return;
     const view = epoch;
@@ -585,23 +621,32 @@ export function client() {
             ? "隔离实例"
             : "只读实例";
       el("private").hidden = !data.private;
-      if (goals.some((g) => g.restricted && g.id === selected)) {
-        modal("proof").close();
-        el("proofText").replaceChildren();
+      if (proof && !goals.some((g) => g.id === proof?.goal && !g.restricted && g.integrity)) {
+        clearProof();
       }
-      const items = goals.filter((g) =>
-        filter === "pending"
-          ? pending(g)
-          : filter === "active"
-            ? !closed(g)
-            : filter === "closed"
-              ? closed(g)
-              : true,
+      const query = input("search").value.trim().toLowerCase();
+      for (const b of categories) {
+        const active = filter === b.dataset.filter;
+        b.classList.toggle("chosen", active);
+        b.setAttribute("aria-pressed", String(active));
+        if (active) el("title").textContent = b.querySelector("strong")?.textContent ?? "";
+        b.querySelector("span")?.replaceChildren(
+          String(goals.filter((g) => matches(g, b.dataset.filter)).length),
+        );
+      }
+      const items = goals.filter(
+        (g) =>
+          matches(g, filter) &&
+          (!query || (!g.restricted && g.objective.toLowerCase().includes(query))),
       );
+      el("welcome").hidden = goals.length > 0 || filter !== "all" || !!query;
+      el("layout").hidden = !el("welcome").hidden;
+      el("memoryPanel").hidden = !data.memory;
       const chosen = items.find((g) => g.id === selected) ?? items[0];
       selected = chosen?.id ?? "";
       const signature = JSON.stringify([
         filter,
+        query,
         selected,
         goals.map((g) => [
           g.id,
@@ -619,16 +664,12 @@ export function client() {
         el("details").hidden = !chosen;
         if (!chosen) el("details").replaceChildren();
         if (!chosen)
-          add(
-            list,
-            "div",
-            goals.length ? "此分类暂无委托" : "还没有委托。新建一项，设置首次跟进时间。",
-            "empty",
-          );
+          add(list, "div", query ? "没有匹配的委托，试试其他关键词。" : "此分类暂无委托", "empty");
         for (const g of items) {
           const b = add(list, "button", "", g.id === selected ? "chosen" : "");
           add(b, "em", badge(g), pending(g) ? "attention" : "");
-          add(b, "b", g.objective ?? "已限制访问");
+          b.setAttribute("aria-current", String(g.id === selected));
+          add(b, "b", g.restricted ? "已限制访问" : g.objective);
           add(
             b,
             "small",
@@ -660,21 +701,36 @@ export function client() {
     void refresh(true);
   };
   el("logout").onclick = disconnect;
-  for (const b of document.querySelectorAll<HTMLButtonElement>("[data-filter]")) {
-    b.classList.toggle("chosen", filter === b.dataset.filter);
+  for (const b of categories) {
     b.onclick = () => {
       filter = b.dataset.filter ?? "all";
-      for (const item of el("filters").children) item.classList.toggle("chosen", item === b);
+      input("search").value = "";
       void refresh(true);
     };
   }
+  let searchTimer: number;
+  el("search").oninput = () => {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => void refresh(), 180);
+  };
+  el("compose").onsubmit = (e) => {
+    e.preventDefault();
+    el("new").click();
+  };
   el("new").onclick = () => {
     el("validation").textContent = "";
     modal("editor").showModal();
   };
+  el("draft").oninput = () => {
+    input("objective").value = input("draft").value;
+    creationKey = crypto.randomUUID();
+  };
+  el("objective").oninput = () => {
+    input("draft").value = input("objective").value;
+  };
   el("close").onclick = () => modal("editor").close();
-  el("dismiss").onclick = () => modal("proof").close();
-  modal("proof").onclose = () => el("proofText").replaceChildren();
+  el("dismiss").onclick = clearProof;
+  modal("proof").oncancel = clearProof;
   el("count").oninput = () => {
     el("multi").hidden = Number(input("count").value) <= 1;
   };
@@ -724,7 +780,13 @@ export function client() {
         };
     try {
       const result = await api("/goals", body);
+      // Every edit rotates the idempotency key, including edits outside the dialog.
+      if (creationKey !== body.key) {
+        await refresh();
+        return;
+      }
       selected = result.id;
+      input("draft").value = "";
       creationKey = crypto.randomUUID();
       modal("editor").close();
       (el("create") as HTMLFormElement).reset();
@@ -733,6 +795,7 @@ export function client() {
       el("textLabel").hidden = true;
       (el("filters").firstElementChild as HTMLButtonElement).click();
     } catch (err) {
+      if (creationKey !== body.key) return;
       el("validation").textContent = err instanceof Error ? err.message : "创建失败";
     }
   };
