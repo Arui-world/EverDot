@@ -39,7 +39,7 @@ function main() {
   const keys = mode !== "readonly" ? JSON.parse(process.env.EVERDOT_KEYS ?? "") : undefined;
   if (mode !== "readonly" && !keys) throw Error("missing keys");
   if (mode === "reconcile") {
-    reconcileExisting(dir, keys);
+    reconcileExisting(dir, keys, process.env.EVERDOT_HOST, process.env.EVERDOT_PIN);
     return;
   }
   if (mode === "browser-reconcile" || mode === "browser-init") {
@@ -78,7 +78,15 @@ function main() {
       process.versions.node.split(".")[0] !== "24"
     )
       throw Error("unsupported profile");
-    const config = { dir, token, principal: "test_user", dot: "test_dot", chat: "private", keys };
+    const config = {
+      dir,
+      token,
+      principal: "test_user",
+      dot: "test_dot",
+      chat: "private",
+      keys,
+      host: process.env.EVERDOT_HOST,
+    };
     if (mode === "delivery-init") {
       console.log(initializeDelivery(config));
       return;

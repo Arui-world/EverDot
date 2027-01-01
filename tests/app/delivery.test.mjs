@@ -8,6 +8,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fixture } from "./fixture.mjs";
 import { keys } from "./private.mjs";
 import { initializeDelivery, openDelivery } from "../../dist/apps/server/src/delivery.js";
+import { migrateDelivery } from "../../dist/apps/server/src/migration.js";
+import { reconcileExisting } from "../../dist/apps/server/src/reconcile.js";
 import { openControl } from "../../dist/apps/server/src/control.js";
 import { prepareExport } from "../../dist/apps/server/src/export.js";
 import { loopback, telemetry } from "../../dist/apps/server/src/telemetry.js";
@@ -19,6 +21,7 @@ import { execute } from "../../dist/packages/runtime/src/session.js";
 
 function setup(t) {
   const { config } = fixture(t);
+  config.host = fixture(t).config.dir;
   config.keys = keys();
   const pin = initializeDelivery(config);
   const open = (args = config, p = pin, options) => openDelivery(args, p, () => {}, options);
@@ -55,7 +58,7 @@ test("AC01.1 P8 private profile rejects wrong version, instance, keys and stale 
     a.control.accept({ key: "stable", text: "test" });
     db.exec("PRAGMA user_version=6");
     assert.equal((await call(a, "/ready")).status, 503);
-    assert.equal(consumer(a.control).claim(), null);
+    assert.throws(() => consumer(a.control).claim(), /inactive generation/);
     assert.equal(db.prepare("SELECT count(*) n FROM run").get().n, 0);
   } finally {
     a.close();
@@ -148,7 +151,7 @@ test("AC01.3 P8 single Goal export binds proof and owner through release", async
     const finish = prepareExport(s, id);
     assert.ok(finish);
     s.db.exec("UPDATE binding SET enabled=0; UPDATE binding SET enabled=1");
-    assert.equal(finish(), undefined);
+    assert.throws(() => finish(), /inactive generation/);
     assert.equal((await call(p, path, config.token)).status, 503);
   } finally {
     p.close();
@@ -187,4 +190,91 @@ test("AC01.3 P8 transport bounds queued spans, refuses redirect and requires suc
   const span = (n) => JSON.parse(bodies[n]).resourceSpans[0].scopeSpans[0].spans[0];
   assert.equal(span(3).traceId, span(0).traceId);
   assert.notEqual(span(3).spanId, span(0).spanId);
+});
+test("AC01.2 P8 offline migration binds startup and reconciliation to the original pending chain", async (t) => {
+  const { config, pin, open } = setup(t);
+  config.backup = fixture(t).config.dir;
+  const to = fixture(t).config.dir;
+  const target = { ...config, dir: to };
+  const move = (action) => migrateDelivery(config, pin, action, to, "controlled-move");
+  async function run(s) {
+    const w = consumer(s),
+      job = w.claim();
+    assert.ok(job);
+    assert.equal(await execute(s, w, job, { publish: (x) => enqueue(s, job, x) }), true);
+    return job.id;
+  }
+  const chain = (s) => ({
+    ...s.db
+      .prepare(`SELECT g.id,g.revision,g.used,g.runs,g.generation,s.ordinal,s.event,s.root,s.deadline,
+    e.submission,i.task,i.effectKey,i.digest,i.id card FROM goal g JOIN goal_step s ON s.goal=g.id
+    JOIN event e ON e.id=s.event JOIN intent i ON i.event=e.id`)
+      .get(),
+  });
+  const prior = open();
+  let before;
+  try {
+    const s = prior.control;
+    const spec = {
+      key: "initial",
+      objective: "sample",
+      count: 1,
+      result: "private_text",
+      text: "private",
+    };
+    command(s, parseGoal(JSON.stringify(spec), true));
+    tick(s);
+    await run(s);
+    before = chain(s);
+    assert.ok(before.task);
+    await assert.rejects(move("seal"));
+  } finally {
+    prior.close();
+  }
+  await move("seal");
+  await move("prepare");
+  for (const dir of [config.dir, config.backup, to]) {
+    assert.throws(() => openControl({ ...config, dir, guard: () => true }));
+    assert.throws(() => reconcileExisting(dir, config.keys));
+    assert.throws(() => reconcileExisting(dir, config.keys, config.host, pin));
+  }
+  const active = await move("activate");
+  assert.notEqual(active.pin, pin);
+  assert.throws(() => open());
+  assert.throws(() => open(target, pin));
+  assert.throws(() => reconcileExisting(to, config.keys, config.host, pin));
+  reconcileExisting(to, config.keys, config.host, active.pin);
+  const next = open(target, active.pin);
+  try {
+    const s = next.control;
+    assert.deepEqual(chain(s), before);
+    assert.throws(
+      () => s.db.exec("DELETE FROM audit WHERE kind GLOB 'migration:*'"),
+      /immutable receipt/,
+    );
+    assert.equal(consumer(s).claim(), null);
+    assert.equal(s.db.prepare("SELECT count(*) n FROM effect").get().n, 0);
+    const card = s.approvals.byEvent(before.event);
+    s.write(() =>
+      s.approvals.decision(card.id, {
+        action: "approve",
+        key: "original",
+        digest: before.digest,
+        revision: card.revision,
+      }),
+    );
+    assert.equal(await run(s), before.event);
+    assert.equal(dispatch(s), true);
+  } finally {
+    next.close();
+  }
+  await assert.rejects(move("abort"));
+  const again = open(target, active.pin);
+  try {
+    assert.equal(dispatch(again.control), false);
+    for (const table of ["goal", "effect", "visible"])
+      assert.equal(again.control.db.prepare(`SELECT count(*) n FROM ${table}`).get().n, 1);
+  } finally {
+    again.close();
+  }
 });

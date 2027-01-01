@@ -28,6 +28,7 @@ test(
     });
     const env = {
       EVERDOT_DATA: config.dir,
+      EVERDOT_HOST: fixture(t).config.dir,
       EVERDOT_TOKEN: config.token,
       EVERDOT_MODEL: "local",
       EVERDOT_KEYS: JSON.stringify(keys()),

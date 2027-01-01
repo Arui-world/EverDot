@@ -1,43 +1,65 @@
-import { createHash } from "node:crypto";
-import { lstatSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { DatabaseSync } from "node:sqlite";
-import { policy } from "../../../packages/core/src/approval.js";
-import { root, vault } from "../../../packages/evidence/src/vault.js";
+import { root } from "../../../packages/evidence/src/vault.js";
+import {
+  acquire,
+  empty,
+  identity,
+  journal,
+  locked,
+  pin,
+  requireState,
+  separate,
+  syncDirectory,
+} from "./generation.js";
 import { isolatedCheck } from "../../../packages/worker/src/writer.js";
-import { openControl, checkKeyRing, type Config } from "./control.js";
+import { openControl, type Config } from "./control.js";
 import { createApi } from "./api.js";
 import { installExport } from "./export.js";
 import { loopback, telemetry } from "./telemetry.js";
 
-function file(path: string) {
-  const s = lstatSync(path, { bigint: true });
-  if (!s.isFile() || s.nlink !== 1n || !s.ino) throw Error("invalid file");
-  return [s.dev, s.ino, s.birthtimeNs].join("/");
-}
-
-function identity(dir: string) {
-  return [root(dir), file(join(dir, "control.db")), file(join(dir, "delivery-host.db"))].join(":");
-}
-function pin(files: string, session: string, authority: number) {
-  return createHash("sha256")
-    .update(JSON.stringify([files, session, authority]))
-    .digest("hex");
-}
-
-// Provision once, separately from every subsequent start. Never adopt an existing directory.
+// Provision a new data directory with a separate, host-owned authority.
 export function initializeDelivery(config: Config) {
+  const host = config.host;
+  requireState(host && config.keys && !config.guard && !readdirSync(config.dir).length);
   root(config.dir);
-  if (!config.keys || readdirSync(config.dir).length)
-    throw Error("require empty delivery directory");
-  const c = openControl(config);
+  separate(host, config.dir);
+  const log = journal(host, true);
   try {
-    const host = new DatabaseSync(join(config.dir, "delivery-host.db"));
-    host.close();
-    return pin(identity(config.dir), c.session, 1);
+    const c = openControl(config);
+    try {
+      const path = join(config.dir, "delivery-host.db");
+      const sessionLock = join(config.dir, `${c.session}.lock.db`);
+      empty(sessionLock);
+      const binding = locked(sessionLock);
+      try {
+        binding.exec("PRAGMA user_version=1;COMMIT");
+      } finally {
+        binding.close();
+      }
+      empty(path);
+      const lease = locked(path);
+      try {
+        c.db.exec("PRAGMA application_id=1");
+        lease.exec("PRAGMA user_version=1;COMMIT");
+        syncDirectory(config.dir);
+        const active = {
+          dir: config.dir,
+          files: identity(config.dir),
+          session: c.session,
+          authority: 1,
+          generation: 1,
+        };
+        log.publish({ phase: "active", active, operation: "init" });
+        return pin(log.owner, active);
+      } finally {
+        lease.close();
+      }
+    } finally {
+      c.db.close();
+    }
   } finally {
-    c.db.close();
+    log.close();
   }
 }
 
@@ -49,37 +71,12 @@ export function openDelivery(
 ) {
   if (!config.keys || config.auditor || !/^[0-9a-f]{64}$/.test(expected))
     throw Error("invalid profile");
-  const keys = vault(config.dir, config.keys).identifiers;
-  const files = identity(config.dir);
+  requireState(config.host);
   const collector =
     options.collector === undefined ? undefined : telemetry(loopback(options.collector));
-  const host = new DatabaseSync(
-    `${pathToFileURL(join(config.dir, "delivery-host.db")).href}?mode=rw`,
-  );
-  function guard(db: DatabaseSync) {
-    if (
-      !host.isTransaction ||
-      files !== identity(config.dir) ||
-      db.prepare("PRAGMA user_version").get()?.user_version !== 7
-    )
-      return false;
-    const r = db
-      .prepare(
-        "SELECT session,authority,observed FROM binding b,installation i WHERE b.id=1 AND b.enabled=1 AND i.id=1 AND i.mode=?",
-      )
-      .get(policy);
-    if (
-      !r ||
-      pin(files, String(r.session), Number(r.authority)) !== expected ||
-      Number(r.observed) > Date.now()
-    )
-      return false;
-    checkKeyRing(db, keys, false);
-    return true;
-  }
+  const host = acquire(config.host, config.dir, expected);
   try {
-    host.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
-    const { control, app } = createApi({ ...config, guard }, wake);
+    const { control, app } = createApi({ ...config, guard: host.current }, wake);
     try {
       const db = control.db;
       if (
